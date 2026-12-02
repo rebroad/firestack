@@ -94,7 +94,7 @@ func (f *icmpForwarder) reply4(id stack.TransportEndpointID, pkt *stack.PacketBu
 	src := remoteAddrPort(id)
 	dst := localAddrPort(id)
 	if h, ok := f.h.(GDefaultEchoReplyHandler); ok && h.UseDefaultEchoReply(src, dst) {
-		return true // let gVisor send the sole echo reply
+		return false // let gVisor send the sole echo reply
 	}
 	// consult the stack-wide ICMP rate limiter; see: stackopts.go:SetNetstackOpts
 	// github.com/google/gvisor/blob/738e1d995f/pkg/tcpip/network/ipv4/icmp.go
@@ -216,7 +216,7 @@ func (f *icmpForwarder) reply6(id stack.TransportEndpointID, pkt *stack.PacketBu
 	src := remoteAddrPort(id)
 	dst := localAddrPort(id)
 	if h, ok := f.h.(GDefaultEchoReplyHandler); ok && h.UseDefaultEchoReply(src, dst) {
-		return true // let gVisor send the sole echo reply
+		return false // let gVisor send the sole echo reply
 	}
 
 	l3 := pkt.Network() // l3.Dst == id.LocalAddr and l3.Src == id.RemoteAddr
