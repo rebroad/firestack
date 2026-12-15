@@ -167,6 +167,34 @@ func TestInjectedZeroTierEchoGetsOneTTL64Reply(t *testing.T) {
 	}
 }
 
+func TestZeroTierDefaultRouteDoesNotReplaceTUNDefaults(t *testing.T) {
+	routes, err := parseRoutes("0.0.0.0/0=192.168.194.3,192.168.194.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ztRoutes, err := routesForNIC(routes, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gt := &gtunnel{ztNets: map[string]*zeroTierNetwork{
+		"test": {
+			nicID: 2,
+			routes: []zeroTierRoute{
+				{route: ztRoutes[0], networkID: "test", prefix: routes[0].prefix},
+				{route: ztRoutes[1], networkID: "test", prefix: routes[1].prefix},
+			},
+		},
+	}}
+
+	got := gt.zeroTierRoutesLocked()
+	if len(got) != 3 || got[0].Destination != header.IPv4EmptySubnet || got[0].NIC != 1 || got[1].Destination != header.IPv6EmptySubnet || got[1].NIC != 1 {
+		t.Fatalf("route table = %#v; want IPv4 and IPv6 TUN defaults followed by the ZeroTier subnet", got)
+	}
+	if _, ok := ZeroTierNICForAddress(gt, netip.MustParseAddr("8.8.8.8")); !ok {
+		t.Fatal("advertised ZeroTier default route is unavailable to explicit ZeroTier dial selection")
+	}
+}
+
 func TestParseZeroTierRouteSyntax(t *testing.T) {
 	routes, err := parseRoutes("10.9.0.0/16=10.8.0.1@42, ::/0@7")
 	if err != nil {
@@ -233,7 +261,7 @@ func TestZeroTierRouteSelectionUsesPrefixMetricAndNetworkID(t *testing.T) {
 	}
 }
 
-func TestZeroTierDefaultRouteIsInstalledOnlyWhenAdvertised(t *testing.T) {
+func TestZeroTierDefaultRouteSelectsExplicitDialWithoutReplacingTUN(t *testing.T) {
 	base := netstack.DefaultRoutes()
 	hasDefault := func(routes []tcpip.Route, subnet tcpip.Subnet) bool {
 		for _, route := range routes {
@@ -259,9 +287,12 @@ func TestZeroTierDefaultRouteIsInstalledOnlyWhenAdvertised(t *testing.T) {
 		t.Fatalf("advertising IPv4 default should route IPv4 through ZeroTier and preserve IPv6 default: %v", got)
 	}
 	for _, route := range got {
-		if route.Destination == header.IPv4EmptySubnet && route.NIC != nic {
-			t.Fatalf("IPv4 default uses NIC %d; want ZeroTier NIC %d", route.NIC, nic)
+		if route.Destination == header.IPv4EmptySubnet && route.NIC != 1 {
+			t.Fatalf("IPv4 default uses NIC %d; want TUN NIC 1", route.NIC)
 		}
+	}
+	if selected, ok := ZeroTierNICForAddress(gt, netip.MustParseAddr("8.8.8.8")); !ok || selected != nic {
+		t.Fatalf("explicit ZeroTier selection = NIC %d, %t; want advertised NIC %d", selected, ok, nic)
 	}
 }
 

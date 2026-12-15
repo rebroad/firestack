@@ -47,7 +47,6 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -407,16 +406,15 @@ func (t *gtunnel) nextZeroTierNICIDLocked() tcpip.NICID {
 
 func (t *gtunnel) zeroTierRoutesLocked() []tcpip.Route {
 	var entries []zeroTierRoute
-	default4, default6 := false, false
 	for _, network := range t.ztNets {
 		for _, route := range network.routes {
+			// A ZeroTier default route selects the NIC for explicit
+			// DialZeroTier flows; it must not replace the TUN defaults used
+			// by gVisor while establishing intercepted proxy flows.
+			if route.prefix.Bits() == 0 {
+				continue
+			}
 			entries = append(entries, route)
-			if route.prefix.Bits() == 0 && route.prefix.Addr().Is4() {
-				default4 = true
-			}
-			if route.prefix.Bits() == 0 && route.prefix.Addr().Is6() {
-				default6 = true
-			}
 		}
 		for _, addr := range network.addresses {
 			// Interface addresses retain host bits; their subnet route must be masked.
@@ -436,12 +434,6 @@ func (t *gtunnel) zeroTierRoutesLocked() []tcpip.Route {
 		return entries[i].networkID < entries[j].networkID
 	})
 	base := netstack.DefaultRoutes()
-	if default4 {
-		base = removeDefaultRoute(base, header.IPv4EmptySubnet)
-	}
-	if default6 {
-		base = removeDefaultRoute(base, header.IPv6EmptySubnet)
-	}
 	for _, entry := range entries {
 		base = append(base, entry.route)
 	}
@@ -455,15 +447,6 @@ func networkIDFromNic(nets map[string]*zeroTierNetwork, nic tcpip.NICID) string 
 		}
 	}
 	return ""
-}
-
-func removeDefaultRoute(routes []tcpip.Route, dst tcpip.Subnet) []tcpip.Route {
-	for i := range routes {
-		if routes[i].Destination == dst {
-			return append(routes[:i], routes[i+1:]...)
-		}
-	}
-	return routes
 }
 
 func (t *gtunnel) injectZeroTierFrame(networkID string, frame []byte) error {
