@@ -167,34 +167,6 @@ func TestInjectedZeroTierEchoGetsOneTTL64Reply(t *testing.T) {
 	}
 }
 
-func TestZeroTierDefaultRouteDoesNotReplaceTUNDefaults(t *testing.T) {
-	routes, err := parseRoutes("0.0.0.0/0=192.168.194.3,192.168.194.0/24")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ztRoutes, err := routesForNIC(routes, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gt := &gtunnel{ztNets: map[string]*zeroTierNetwork{
-		"test": {
-			nicID: 2,
-			routes: []zeroTierRoute{
-				{route: ztRoutes[0], networkID: "test", prefix: routes[0].prefix},
-				{route: ztRoutes[1], networkID: "test", prefix: routes[1].prefix},
-			},
-		},
-	}}
-
-	got := gt.zeroTierRoutesLocked()
-	if len(got) != 3 || got[0].Destination != header.IPv4EmptySubnet || got[0].NIC != 1 || got[1].Destination != header.IPv6EmptySubnet || got[1].NIC != 1 {
-		t.Fatalf("route table = %#v; want IPv4 and IPv6 TUN defaults followed by the ZeroTier subnet", got)
-	}
-	if _, ok := ZeroTierNICForAddress(gt, netip.MustParseAddr("8.8.8.8")); !ok {
-		t.Fatal("advertised ZeroTier default route is unavailable to explicit ZeroTier dial selection")
-	}
-}
-
 func TestParseZeroTierRouteSyntax(t *testing.T) {
 	routes, err := parseRoutes("10.9.0.0/16=10.8.0.1@42, ::/0@7")
 	if err != nil {
@@ -261,7 +233,7 @@ func TestZeroTierRouteSelectionUsesPrefixMetricAndNetworkID(t *testing.T) {
 	}
 }
 
-func TestZeroTierDefaultRouteSelectsExplicitDialWithoutReplacingTUN(t *testing.T) {
+func TestZeroTierDefaultRouteCoexistsWithTUNDefaults(t *testing.T) {
 	base := netstack.DefaultRoutes()
 	hasDefault := func(routes []tcpip.Route, subnet tcpip.Subnet) bool {
 		for _, route := range routes {
@@ -286,10 +258,14 @@ func TestZeroTierDefaultRouteSelectsExplicitDialWithoutReplacingTUN(t *testing.T
 	if !hasDefault(got, header.IPv4EmptySubnet) || !hasDefault(got, header.IPv6EmptySubnet) {
 		t.Fatalf("advertising IPv4 default should route IPv4 through ZeroTier and preserve IPv6 default: %v", got)
 	}
+	var ipv4DefaultNICs []tcpip.NICID
 	for _, route := range got {
-		if route.Destination == header.IPv4EmptySubnet && route.NIC != 1 {
-			t.Fatalf("IPv4 default uses NIC %d; want TUN NIC 1", route.NIC)
+		if route.Destination == header.IPv4EmptySubnet {
+			ipv4DefaultNICs = append(ipv4DefaultNICs, route.NIC)
 		}
+	}
+	if len(ipv4DefaultNICs) != 2 || ipv4DefaultNICs[0] != 1 || ipv4DefaultNICs[1] != nic {
+		t.Fatalf("IPv4 default NICs = %v; want TUN NIC 1 and ZeroTier NIC %d", ipv4DefaultNICs, nic)
 	}
 	if selected, ok := ZeroTierNICForAddress(gt, netip.MustParseAddr("8.8.8.8")); !ok || selected != nic {
 		t.Fatalf("explicit ZeroTier selection = NIC %d, %t; want advertised NIC %d", selected, ok, nic)
@@ -370,6 +346,84 @@ func TestZeroTierUDPFlowEmitsRoutedEthernetFrame(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no Ethernet frame emitted by ZeroTier UDP route")
+	}
+}
+
+func TestZeroTierDefaultUDPFlowUsesZeroTierNICWithoutReplacingTUNDefault(t *testing.T) {
+	const (
+		nwid       = "0123456789abcdef"
+		localMAC   = "02:00:00:00:00:02"
+		gatewayMAC = "02:00:00:00:00:03"
+		remoteAddr = "8.8.8.8:443"
+		payload    = "zerotier-default-route"
+	)
+	s := netstack.NewNetstack()
+	defer s.Close()
+	bridge := &frameRecorder{frames: make(chan []byte, 4)}
+	ep, err := newZeroTierEndpoint(nwid, localMAC, 1400, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nic tcpip.NICID = 2
+	if err := s.CreateNIC(nic, ep); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSpoofing(nic, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPromiscuousMode(nic, true); err != nil {
+		t.Fatal(err)
+	}
+	local := tcpip.AddrFrom4([4]byte{192, 168, 194, 7})
+	if err := s.AddProtocolAddress(nic, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{PEB: stack.CanBePrimaryEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	gateway := tcpip.AddrFrom4([4]byte{192, 168, 194, 3})
+	gatewayMACBytes, err := net.ParseMAC(gatewayMAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddStaticNeighbor(nic, ipv4.ProtocolNumber, gateway, tcpip.LinkAddress(gatewayMACBytes)); err != nil {
+		t.Fatal(err)
+	}
+	routes, err := parseRoutes("0.0.0.0/0=192.168.194.3,192.168.194.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ztRoutes, err := routesForNIC(routes, nic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gt := &gtunnel{stack: s, ztNets: map[string]*zeroTierNetwork{nwid: {
+		nicID: nic,
+		routes: []zeroTierRoute{
+			{route: ztRoutes[0], networkID: nwid, prefix: routes[0].prefix},
+			{route: ztRoutes[1], networkID: nwid, prefix: routes[1].prefix},
+		},
+	}}}
+	s.SetRouteTable(gt.zeroTierRoutesLocked())
+
+	conn, err := DialZeroTier(gt, "udp", remoteAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-bridge.frames:
+		if !bytes.Equal(frame[:6], gatewayMACBytes) {
+			t.Fatalf("default route Ethernet destination = %x; want gateway %x", frame[:6], gatewayMACBytes)
+		}
+		if got := header.Ethernet(frame).Type(); got != header.IPv4ProtocolNumber {
+			t.Fatalf("Ethernet type = %#x, want IPv4", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ZeroTier default UDP flow emitted no Ethernet frame")
 	}
 }
 

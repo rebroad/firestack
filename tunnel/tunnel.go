@@ -408,12 +408,6 @@ func (t *gtunnel) zeroTierRoutesLocked() []tcpip.Route {
 	var entries []zeroTierRoute
 	for _, network := range t.ztNets {
 		for _, route := range network.routes {
-			// A ZeroTier default route selects the NIC for explicit
-			// DialZeroTier flows; it must not replace the TUN defaults used
-			// by gVisor while establishing intercepted proxy flows.
-			if route.prefix.Bits() == 0 {
-				continue
-			}
 			entries = append(entries, route)
 		}
 		for _, addr := range network.addresses {
