@@ -19,6 +19,7 @@ import (
 	"github.com/celzero/firestack/intra/log"
 	"github.com/celzero/firestack/intra/settings"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -45,7 +46,8 @@ type GUDPConn struct {
 	stack *stack.Stack
 
 	// conn exposes UDP semantics atop endpoint
-	c atomic.Pointer[gonet.UDPConn]
+	c         atomic.Pointer[gonet.UDPConn]
+	readState atomic.Pointer[udpReadState]
 	// local addr (remote addr in netstack)
 	// ex: 10.111.222.1:20716; same as endpoint.GetRemoteAddress
 	src netip.AddrPort
@@ -57,6 +59,11 @@ type GUDPConn struct {
 
 	eim bool // endpoint is muxed
 	eif bool // endpoint is transparent
+}
+
+type udpReadState struct {
+	ep tcpip.Endpoint
+	wq *waiter.Queue
 }
 
 // ref: github.com/google/gvisor/blob/e89e736f1/pkg/tcpip/adapters/gonet/gonet_test.go#L373
@@ -293,6 +300,9 @@ func (g *GUDPConn) Establish() error {
 				g.o, ep != nil, g.src, g.dst, err)
 			return e(err)
 		} else {
+			ep.SocketOptions().SetReceiveTTL(true)
+			ep.SocketOptions().SetReceiveHopLimit(true)
+			g.readState.Store(&udpReadState{ep: ep, wq: wq})
 			g.c.Store(gonet.NewUDPConn(wq, ep))
 		}
 	}
@@ -336,6 +346,45 @@ func (g *GUDPConn) Read(data []byte) (int, error) {
 		return c.Read(data)
 	}
 	return 0, netError(g, "udp", g.o+":read", io.ErrNoProgress)
+}
+
+// ReadWithHopLimit reads one UDP datagram and returns its received IP TTL or
+// hop limit when the endpoint exposes it.
+func (g *GUDPConn) ReadWithHopLimit(data []byte) (int, uint8, bool, error) {
+	state := g.readState.Load()
+	if state == nil {
+		n, err := g.Read(data)
+		return n, 0, false, err
+	}
+
+	writer := tcpip.SliceWriter(data)
+	result, err := state.ep.Read(&writer, tcpip.ReadOptions{})
+	if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+		waitEntry, notifyCh := waiter.NewChannelEntry(waiter.ReadableEvents)
+		state.wq.EventRegister(&waitEntry)
+		defer state.wq.EventUnregister(&waitEntry)
+		for {
+			result, err = state.ep.Read(&writer, tcpip.ReadOptions{})
+			if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+				break
+			}
+			<-notifyCh
+		}
+	}
+	if _, ok := err.(*tcpip.ErrClosedForReceive); ok {
+		return 0, 0, false, io.EOF
+	}
+	if err != nil {
+		return 0, 0, false, netError(g, "udp", g.o+":read", errors.New(err.String()))
+	}
+	control := result.ControlMessages
+	if control.HasTTL {
+		return result.Count, control.TTL, true, nil
+	}
+	if control.HasHopLimit {
+		return result.Count, control.HopLimit, true, nil
+	}
+	return result.Count, 0, false, nil
 }
 
 func (g *GUDPConn) WriteTo(data []byte, addr net.Addr) (int, error) {

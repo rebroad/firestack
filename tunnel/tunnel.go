@@ -50,6 +50,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // Tunnel represents a session on a TUN device.
@@ -573,10 +575,61 @@ func DialZeroTier(t Tunnel, network, remote string) (net.Conn, error) {
 	case "tcp", "tcp4", "tcp6":
 		return gonet.DialTCP(gt.stack, *addr, proto)
 	case "udp", "udp4", "udp6":
-		return gonet.DialUDP(gt.stack, nil, addr, proto)
+		var wq waiter.Queue
+		ep, err := gt.stack.NewEndpoint(udp.ProtocolNumber, proto, &wq)
+		if err != nil {
+			return nil, errors.New(err.String())
+		}
+		if err := ep.Connect(*addr); err != nil {
+			ep.Close()
+			return nil, errors.New(err.String())
+		}
+		return &zeroTierUDPConn{
+			UDPConn: gonet.NewUDPConn(&wq, ep),
+			ep:      ep,
+			network: proto,
+		}, nil
 	default:
 		return nil, net.UnknownNetworkError(network)
 	}
+}
+
+type zeroTierUDPConn struct {
+	*gonet.UDPConn
+	ep      tcpip.Endpoint
+	network tcpip.NetworkProtocolNumber
+	writeMu sync.Mutex
+}
+
+func (c *zeroTierUDPConn) Write(data []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.UDPConn.Write(data)
+}
+
+func (c *zeroTierUDPConn) WriteWithHopLimit(data []byte, hopLimit uint8, hasHopLimit bool) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if !hasHopLimit {
+		return c.UDPConn.Write(data)
+	}
+
+	var option tcpip.SockOptInt
+	defaultValue := tcpip.UseDefaultIPv4TTL
+	switch c.network {
+	case ipv4.ProtocolNumber:
+		option = tcpip.IPv4TTLOption
+	case ipv6.ProtocolNumber:
+		option = tcpip.IPv6HopLimitOption
+		defaultValue = tcpip.UseDefaultIPv6HopLimit
+	default:
+		return 0, errors.New("unsupported ZeroTier UDP address family")
+	}
+	if err := c.ep.SetSockOptInt(option, int(hopLimit)); err != nil {
+		return 0, errors.New(err.String())
+	}
+	defer c.ep.SetSockOptInt(option, defaultValue)
+	return c.UDPConn.Write(data)
 }
 
 // DialZeroTierPacketConn opens a packet endpoint on the NIC selected by the

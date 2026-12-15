@@ -59,6 +59,20 @@ func (rw rwext) Write(b []byte) (n int, err error) {
 	return rw.Conn.Write(b)
 }
 
+// WriteWithHopLimit forwards per-datagram hop-limit metadata when supported.
+func (rw rwext) WriteWithHopLimit(b []byte, hopLimit uint8, hasHopLimit bool) (int, error) {
+	rw.extendw()
+	if writer, ok := rw.Conn.(core.HopLimitWriter); ok {
+		return writer.WriteWithHopLimit(b, hopLimit, hasHopLimit)
+	}
+	return rw.Conn.Write(b)
+}
+
+func (rw rwext) SupportsHopLimit() bool {
+	_, ok := rw.Conn.(core.HopLimitWriter)
+	return ok
+}
+
 // ReadFrom implements core.RetrierConn.
 func (rw rwext) ReadFrom(r io.Reader) (n int64, err error) {
 	switch c := rw.Unwrap().(type) {

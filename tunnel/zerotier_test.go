@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/celzero/firestack/intra/core"
 	"github.com/celzero/firestack/intra/netstack"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -411,7 +412,11 @@ func TestZeroTierDefaultUDPFlowUsesZeroTierNICWithoutReplacingTUNDefault(t *test
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := conn.Write([]byte(payload)); err != nil {
+	writer, ok := conn.(core.HopLimitWriter)
+	if !ok {
+		t.Fatal("ZeroTier UDP connection does not preserve hop limits")
+	}
+	if _, err := writer.WriteWithHopLimit([]byte(payload), 7, true); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -421,6 +426,10 @@ func TestZeroTierDefaultUDPFlowUsesZeroTierNICWithoutReplacingTUNDefault(t *test
 		}
 		if got := header.Ethernet(frame).Type(); got != header.IPv4ProtocolNumber {
 			t.Fatalf("Ethernet type = %#x, want IPv4", got)
+		}
+		ip := header.IPv4(frame[header.EthernetMinimumSize:])
+		if got := ip.TTL(); got != 7 {
+			t.Fatalf("ZeroTier UDP TTL = %d, want 7", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("ZeroTier default UDP flow emitted no Ethernet frame")

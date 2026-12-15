@@ -19,12 +19,35 @@ var (
 	errInvalidWrite = errors.New("invalid write result")
 )
 
+// HopLimitReader reads one datagram and its received IP hop limit.
+type HopLimitReader interface {
+	ReadWithHopLimit([]byte) (int, uint8, bool, error)
+}
+
+// HopLimitWriter writes one datagram with its original IP hop limit.
+type HopLimitWriter interface {
+	WriteWithHopLimit([]byte, uint8, bool) (int, error)
+}
+
+// HopLimitWriterSupport reports whether a wrapper's underlying connection can
+// preserve per-datagram IP hop limits.
+type HopLimitWriterSupport interface {
+	SupportsHopLimit() bool
+}
+
 // Pipe reads data from src to dst, and returns the number of bytes copied.
 // Prefers src.WriteTo(dst) and dst.ReadFrom(src) if available.
 // Otherwise, it uses core.Stream.
 func Pipe(dst io.Writer, src io.Reader) (int64, error) {
 	if IsNil(src) || IsNil(dst) {
 		return 0, errNoPipe
+	}
+	if reader, ok := src.(HopLimitReader); ok {
+		if writer, ok := dst.(HopLimitWriter); ok {
+			if support, ok := dst.(HopLimitWriterSupport); !ok || support.SupportsHopLimit() {
+				return pipeHopLimit(writer, reader)
+			}
+		}
 	}
 
 	// when "uploading" src is wired to TUN via netstack as either
@@ -46,6 +69,45 @@ func Pipe(dst io.Writer, src io.Reader) (int64, error) {
 		return x.ReadFrom(src)
 	}
 	return Stream(dst, src)
+}
+
+// pipeHopLimit copies UDP datagrams while preserving per-packet hop limits.
+func pipeHopLimit(dst HopLimitWriter, src HopLimitReader) (written int64, err error) {
+	bptr := AllocRegion(B65536)
+	buf := (*bptr)[:B65536]
+	defer func() {
+		*bptr = buf
+		Recycle(bptr)
+	}()
+
+	for {
+		nr, hopLimit, hasHopLimit, readErr := src.ReadWithHopLimit(buf)
+		if nr < 0 || nr > len(buf) {
+			return written, errInvalidWrite
+		}
+		if nr > 0 || readErr == nil {
+			nw, writeErr := dst.WriteWithHopLimit(buf[:nr], hopLimit, hasHopLimit)
+			if nw < 0 || nr < nw {
+				nw = 0
+				if writeErr == nil {
+					writeErr = errInvalidWrite
+				}
+			}
+			written += int64(nw)
+			if writeErr != nil {
+				return written, writeErr
+			}
+			if nr != nw {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if readErr != io.EOF {
+				err = readErr
+			}
+			return written, err
+		}
+	}
 }
 
 // Stream reads data from src in to dst until error, and returns the no. of bytes read.
