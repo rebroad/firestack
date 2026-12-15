@@ -214,22 +214,6 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		smm = udpSummary(zeroTierFlowID(src, target), UNKNOWN_UID_STR, src.Addr(), target.Addr())
 		return nil, smm, errors.New("udp: handler ended")
 	}
-	if target.IsValid() && h.ztFlow != nil && h.ztFlow.contains(target.Addr()) && !h.ztFlow.owns(target.Addr()) {
-		smm = udpSummary(zeroTierFlowID(src, target), UNKNOWN_UID_STR, src.Addr(), target.Addr())
-		smm.PID = "ZeroTier"
-		smm.Target = target.Addr().String()
-		started := time.Now()
-		direct, _, dialErr := h.ztFlow.dial("udp", target.String())
-		if dialErr != nil || direct == nil {
-			return nil, smm, core.OneErr(dialErr, errUdpNoTarget)
-		}
-		if err = gconn.Establish(); err != nil {
-			clos(gconn, direct)
-			return nil, smm, err
-		}
-		smm.Rtt = time.Since(started).Milliseconds()
-		return direct, smm, nil
-	}
 
 	// flow is alg/nat-aware, do not change target or any addrs
 	res, undidAlg, realips, domains := h.onFlow(src, target)

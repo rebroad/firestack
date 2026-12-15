@@ -59,8 +59,8 @@ func (h *icmpHandler) maybeStall(src netip.AddrPort) (secs uint32) {
 }
 
 // UseDefaultEchoReply leaves locally assigned ZeroTier addresses to gVisor's
-// built-in responder. Remote ZeroTier destinations still use Ping and the
-// direct ZeroTier packet path below.
+// built-in responder. Remote ZeroTier destinations pass through Ping's normal
+// firewall and proxy selection before using the selected ZeroTier NIC.
 func (h *icmpHandler) UseDefaultEchoReply(_src, dst netip.AddrPort) bool {
 	return h.ztFlow != nil && dst.IsValid() && h.ztFlow.owns(dst.Addr())
 }
@@ -75,10 +75,6 @@ func (h *icmpHandler) UseDefaultEchoReply(_src, dst netip.AddrPort) bool {
 // see: sturmflut.github.io/linux/ubuntu/2015/01/17/unprivileged-icmp-sockets-on-linux/
 // ex: github.com/prometheus-community/pro-bing/blob/0bacb2d5e/ping.go#L703
 func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bool) {
-	if h.ztFlow != nil && h.ztFlow.contains(target.Addr()) {
-		return h.forwardZeroTier(msg, source, target)
-	}
-
 	var px ipn.Proxy = nil
 	var err error
 	var tx, rx int
@@ -156,7 +152,16 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	rttstart := time.Now()
 	proto, anyaddr := anyaddrFor(dst)
 
-	uc, err := px.Dialer().Probe(proto, anyaddr)
+	var uc net.PacketConn
+	if h.ztFlow != nil && zeroTierDirectProxy(px, smm.RPID) {
+		var selected bool
+		uc, selected, err = h.ztFlow.openPacketConn(dst.Addr())
+		if !selected {
+			uc, err = px.Dialer().Probe(proto, anyaddr)
+		}
+	} else {
+		uc, err = px.Dialer().Probe(proto, anyaddr)
+	}
 	defer core.Close(uc)
 	ucnil := uc == nil || core.IsNil(uc)
 
@@ -186,43 +191,4 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 
 	// TODO: on timeout errs, return false?
 	return true // echoed
-}
-
-// forwardZeroTier routes ICMP on the NIC selected by the destination prefix,
-// without passing it through Rethink's firewall or proxy chain.
-func (h *icmpHandler) forwardZeroTier(msg []byte, source, target netip.AddrPort) (echoed bool) {
-	smm := icmpSummary(zeroTierFlowID(source, target), UNKNOWN_UID_STR)
-	smm.PID = "ZeroTier"
-	smm.Target = target.Addr().String()
-	var tx, rx int
-	var rtt time.Duration
-	var err error
-	defer func() {
-		smm.Tx, smm.Rx = int64(tx), int64(rx)
-		smm.Rtt = rtt.Milliseconds()
-		h.queueSummary(smm.done(err))
-	}()
-
-	if h.status.Load() == HDLEND {
-		err = log.EE("t.icmp: handler ended (%s => %s)", source, target)
-		return false
-	}
-	if h.ztFlow.owns(target.Addr()) {
-		tx, rx = len(msg), len(msg)
-		return true
-	}
-	pc, selected, dialErr := h.ztFlow.openPacketConn(target.Addr())
-	if !selected || dialErr != nil || pc == nil {
-		err = core.OneErr(dialErr, unix.ENETUNREACH)
-		return false
-	}
-	defer core.Close(pc)
-	tx = len(msg)
-	started := time.Now()
-	var reply []byte
-	reply, _, err = core.Echo(pc, msg, net.UDPAddrFromAddrPort(netip.AddrPortFrom(target.Addr(), 0)), target.Addr().Is4())
-	rtt = time.Since(started)
-	rx = len(reply)
-	echoed = err == nil
-	return echoed
 }
