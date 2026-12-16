@@ -87,9 +87,9 @@ func ForwardZeroTierICMPErrorFrame(s *stack.Stack, h GICMPHandler, nic tcpip.NIC
 	ipHdr := header.IPv4(ip)
 	ipHeaderLen := int(ipHdr.HeaderLength())
 	ipTotalLen := int(ipHdr.TotalLength())
-	if ipHeaderLen < header.IPv4MinimumSize || ipTotalLen < ipHeaderLen+header.ICMPv4MinimumSize || ipTotalLen > len(ip) ||
-		ipHdr.FragmentOffset() != 0 || ipHdr.Flags()&header.IPv4FlagMoreFragments != 0 ||
-		ipHdr.TransportProtocol() != header.ICMPv4ProtocolNumber {
+	if ipHdr.TransportProtocol() != header.ICMPv4ProtocolNumber ||
+		ipHeaderLen < header.IPv4MinimumSize || ipTotalLen < ipHeaderLen+header.ICMPv4MinimumSize || ipTotalLen > len(ip) ||
+		ipHdr.FragmentOffset() != 0 || ipHdr.Flags()&header.IPv4FlagMoreFragments != 0 {
 		return false
 	}
 	ip = ip[:ipTotalLen]
@@ -112,8 +112,14 @@ func ForwardZeroTierICMPErrorFrame(s *stack.Stack, h GICMPHandler, nic tcpip.NIC
 	if !ok {
 		return false
 	}
+	log.D("zerotier: incoming ICMPv4 error type %d from %s to %s on NIC %d", icmpHdr.Type(), remote, dst, nic)
 	forwarder, ok := h.(GICMPErrorHandler)
-	if !ok || !forwarder.UseICMPErrorForwarding(netip.AddrPortFrom(remote, 0), netip.AddrPortFrom(dst, 0)) {
+	if !ok {
+		log.D("zerotier: no ICMP error forwarder for %s => %s", remote, dst)
+		return false
+	}
+	if !forwarder.UseICMPErrorForwarding(netip.AddrPortFrom(remote, 0), netip.AddrPortFrom(dst, 0)) {
+		log.D("zerotier: ICMP error not selected for TUN forwarding: %s => %s", remote, dst)
 		return false
 	}
 
