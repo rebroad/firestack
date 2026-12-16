@@ -16,7 +16,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
@@ -115,7 +114,9 @@ func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 	if got := outICMP.Type(); got != header.ICMPv4TimeExceeded {
 		t.Fatalf("ICMP type = %d; want Time Exceeded", got)
 	}
-	quote := out.Data().AsSlice()
+	quoteBuffer := out.Data().ToBuffer()
+	quote := quoteBuffer.Flatten()
+	quoteBuffer.Release()
 	if len(quote) < header.IPv4MinimumSize+header.UDPMinimumSize {
 		t.Fatalf("ICMP quote is too short: %d bytes", len(quote))
 	}
