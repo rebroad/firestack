@@ -33,6 +33,12 @@ type GDefaultEchoReplyHandler interface {
 	UseDefaultEchoReply(src, dst netip.AddrPort) bool
 }
 
+// GICMPErrorHandler selects ICMP errors that must be returned to the Android
+// network stack instead of being consumed by an internal gVisor UDP endpoint.
+type GICMPErrorHandler interface {
+	UseICMPErrorForwarding(src, dst netip.AddrPort) bool
+}
+
 type icmpForwarder struct {
 	o string
 	s *stack.Stack
@@ -87,6 +93,12 @@ func (f *icmpForwarder) reply4(id stack.TransportEndpointID, pkt *stack.PacketBu
 	// ref: github.com/google/gvisor/blob/acf460d0d735/pkg/tcpip/stack/conntrack.go#L933
 	hdr := header.ICMPv4(l4hdr)
 	if hdr.Type() != header.ICMPv4Echo {
+		if hdr.Type() == header.ICMPv4TimeExceeded || hdr.Type() == header.ICMPv4DstUnreachable || hdr.Type() == header.ICMPv4ParamProblem {
+			src, dst := remoteAddrPort(id), localAddrPort(id)
+			if handler, ok := f.h.(GICMPErrorHandler); ok && handler.UseICMPErrorForwarding(src, dst) {
+				return f.forwardICMPErrorToTUN(pkt)
+			}
+		}
 		// netstack handles other msgs except echo / ping
 		log.D("icmp: v4: %s: type %v passthrough", f.o, hdr.Type())
 		return // not handled
@@ -190,6 +202,43 @@ func (f *icmpForwarder) reply4(id stack.TransportEndpointID, pkt *stack.PacketBu
 	})
 
 	return true // handled
+}
+
+// forwardICMPErrorToTUN copies a routed ICMP error from a secondary NIC to the
+// Android TUN NIC. The external UDP socket that received the probe is internal
+// to gVisor; Android applications (including traceroute) can only observe the
+// ICMP error after it is written back through the TUN descriptor.
+func (f *icmpForwarder) forwardICMPErrorToTUN(pkt *stack.PacketBuffer) bool {
+	if pkt.NICID == settings.NICID {
+		return false
+	}
+	networkHeader := pkt.NetworkHeader().Slice()
+	transportHeader := pkt.TransportHeader().Slice()
+	if len(networkHeader) < header.IPv4MinimumSize || len(transportHeader) < header.ICMPv4MinimumSize {
+		return false
+	}
+	remote := pkt.Network().DestinationAddress()
+	route, err := f.s.FindRoute(settings.NICID, tcpip.Address{}, remote, header.IPv4ProtocolNumber, false)
+	if err != nil {
+		log.W("icmp: v4: %s: cannot forward ZeroTier error to TUN: %v", f.o, err)
+		return false
+	}
+	defer route.Release()
+
+	raw := make([]byte, 0, len(networkHeader)+len(transportHeader)+pkt.Data().Size())
+	raw = append(raw, networkHeader...)
+	raw = append(raw, transportHeader...)
+	raw = append(raw, pkt.Data().AsSlice()...)
+	out := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})
+	out.IncRef()
+	defer out.DecRef()
+	if err := route.WriteHeaderIncludedPacket(out); err != nil {
+		log.W("icmp: v4: %s: cannot write ZeroTier error to TUN: %v", f.o, err)
+		return false
+	}
+	log.D("icmp: v4: %s: forwarded ICMP error to TUN (%s => %s)", f.o,
+		pkt.Network().SourceAddress(), remote)
+	return true
 }
 
 func (f *icmpForwarder) reply6(id stack.TransportEndpointID, pkt *stack.PacketBuffer) (handled bool) {

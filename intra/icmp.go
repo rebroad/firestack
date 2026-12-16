@@ -65,6 +65,14 @@ func (h *icmpHandler) UseDefaultEchoReply(_src, dst netip.AddrPort) bool {
 	return h.ztFlow != nil && dst.IsValid() && h.ztFlow.owns(dst.Addr())
 }
 
+// UseICMPErrorForwarding returns ICMP errors for addresses assigned to a
+// ZeroTier NIC to Android through the TUN. gVisor otherwise consumes these
+// errors on the internal UDP endpoint that sent the packet, hiding them from
+// applications such as traceroute.
+func (h *icmpHandler) UseICMPErrorForwarding(_src, dst netip.AddrPort) bool {
+	return h.ztFlow != nil && dst.IsValid() && h.ztFlow.owns(dst.Addr())
+}
+
 // Ping implements netstack.GICMPHandler. Takes ownership of msg.
 // Nb: to send icmp pings, root access is required; and so,
 // send "unprivileged" icmp pings via udp reqs; which do
