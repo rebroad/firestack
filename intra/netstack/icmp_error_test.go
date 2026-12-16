@@ -110,16 +110,15 @@ func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 	if got := outIP.DestinationAddress(); got != local {
 		t.Fatalf("ICMP destination = %s; want %s", got, local)
 	}
-	outICMP := header.ICMPv4(out.TransportHeader().Slice())
+	payload, ok := out.Data().PullUp(header.ICMPv4MinimumSize + header.IPv4MinimumSize + header.UDPMinimumSize)
+	if !ok {
+		t.Fatal("ICMP packet payload is too short")
+	}
+	outICMP := header.ICMPv4(payload[:header.ICMPv4MinimumSize])
 	if got := outICMP.Type(); got != header.ICMPv4TimeExceeded {
 		t.Fatalf("ICMP type = %d; want Time Exceeded", got)
 	}
-	quoteBuffer := out.Data().ToBuffer()
-	quote := quoteBuffer.Flatten()
-	quoteBuffer.Release()
-	if len(quote) < header.IPv4MinimumSize+header.UDPMinimumSize {
-		t.Fatalf("ICMP quote is too short: %d bytes", len(quote))
-	}
+	quote := payload[header.ICMPv4MinimumSize:]
 	if got := header.UDP(quote[header.IPv4MinimumSize:]).DestinationPort(); got != 33434 {
 		t.Fatalf("quoted UDP destination port = %d; want 33434", got)
 	}
