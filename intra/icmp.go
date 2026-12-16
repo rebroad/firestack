@@ -73,6 +73,13 @@ func (h *icmpHandler) UseICMPErrorForwarding(_src, dst netip.AddrPort) bool {
 	return h.ztFlow != nil && dst.IsValid() && h.ztFlow.owns(dst.Addr())
 }
 
+func (h *icmpHandler) TranslateZeroTierUDPError(src, dst netip.AddrPort) (local, remote netip.AddrPort, ok bool) {
+	if h.ztFlow == nil {
+		return
+	}
+	return h.ztFlow.appUDPFlow(src, dst)
+}
+
 // Ping implements netstack.GICMPHandler. Takes ownership of msg.
 // Nb: to send icmp pings, root access is required; and so,
 // send "unprivileged" icmp pings via udp reqs; which do

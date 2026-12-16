@@ -305,6 +305,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 	var px ipn.Proxy
 	var errs error
 	var selectedTarget netip.AddrPort
+	var selectedViaZeroTier bool
 
 	portfwd := settings.PortForward.Load()
 	canportfwd := portfwd
@@ -386,6 +387,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		}
 		if err == nil {
 			errs = nil // reset errs
+			selectedViaZeroTier = ztSelected
 			break
 		} // else try the next realip
 
@@ -434,6 +436,15 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 
 	log.I4(cid, "udp: connect: %s [%s] (proxy? %s@%s) %v => %s/%s; fallback? %t / mux? %t / fwd? %t",
 		cid, uid, pxid, px.GetAddr(), laddr, target, selectedTarget, fallingback, mux, canportfwd)
+	if selectedViaZeroTier && h.ztFlow != nil {
+		if egressLocal, parseErr := netip.ParseAddrPort(laddr.String()); parseErr == nil {
+			h.ztFlow.trackUDPFlow(egressLocal, selectedTarget, src, selectedTarget)
+			log.D("udp: zerotier: tracked ICMP error flow %s => %s as %s => %s",
+				egressLocal, selectedTarget, src, selectedTarget)
+		} else {
+			log.W("udp: zerotier: cannot track ICMP error flow from %v: %v", laddr, parseErr)
+		}
+	}
 
 	return pc, smm, nil // connect
 }

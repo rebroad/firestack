@@ -1,6 +1,7 @@
 package intra
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 )
@@ -40,4 +41,24 @@ func TestZeroTierLocalServiceTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestZeroTierUDPErrorFlowMapsTranslatedTuple(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	flow := newZeroTierFlowPath(ctx)
+	egressLocal := netip.MustParseAddrPort("192.168.194.7:31362")
+	egressRemote := netip.MustParseAddrPort("8.8.8.8:33434")
+	appLocal := netip.MustParseAddrPort("10.111.222.1:57623")
+	flow.trackUDPFlow(egressLocal, egressRemote, appLocal, egressRemote)
+
+	gotLocal, gotRemote, ok := flow.appUDPFlow(egressLocal, egressRemote)
+	if !ok || gotLocal != appLocal || gotRemote != egressRemote {
+		t.Fatalf("appUDPFlow(%s, %s) = (%s, %s, %t), want (%s, %s, true)",
+			egressLocal, egressRemote, gotLocal, gotRemote, ok, appLocal, egressRemote)
+	}
+	if _, _, ok := flow.appUDPFlow(netip.MustParseAddrPort("192.168.194.7:31363"), egressRemote); ok {
+		t.Fatal("appUDPFlow matched a different egress source port")
+	}
+
 }

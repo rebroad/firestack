@@ -30,6 +30,12 @@ func (icmpErrorTestHandler) Ping([]byte, netip.AddrPort, netip.AddrPort) bool { 
 func (icmpErrorTestHandler) UseICMPErrorForwarding(_, dst netip.AddrPort) bool {
 	return dst.Addr() == netip.MustParseAddr("192.168.194.7")
 }
+func (icmpErrorTestHandler) TranslateZeroTierUDPError(src, dst netip.AddrPort) (netip.AddrPort, netip.AddrPort, bool) {
+	if src != netip.MustParseAddrPort("192.168.194.7:40000") || dst != netip.MustParseAddrPort("8.8.8.8:33434") {
+		return netip.AddrPort{}, netip.AddrPort{}, false
+	}
+	return netip.MustParseAddrPort("10.111.222.1:12345"), dst, true
+}
 
 func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 	s := NewNetstack()
@@ -121,8 +127,9 @@ func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 	if got := outIP.SourceAddress(); got != remote {
 		t.Fatalf("ICMP source = %s; want %s", got, remote)
 	}
-	if got := outIP.DestinationAddress(); got != local {
-		t.Fatalf("ICMP destination = %s; want %s", got, local)
+	appLocal := tcpip.AddrFrom4([4]byte{10, 111, 222, 1})
+	if got := outIP.DestinationAddress(); got != appLocal {
+		t.Fatalf("ICMP destination = %s; want %s", got, appLocal)
 	}
 	payload, ok := out.Data().PullUp(out.Data().Size())
 	if !ok {
@@ -138,6 +145,15 @@ func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 	quote := payload[header.ICMPv4MinimumSize:]
 	if got := header.IPv4(quote).TotalLength(); got != uint16(len(inner)) {
 		t.Fatalf("quoted IPv4 total length = %d; want %d", got, len(inner))
+	}
+	if got := header.IPv4(quote).SourceAddress(); got != appLocal {
+		t.Fatalf("quoted IPv4 source = %s; want %s", got, appLocal)
+	}
+	if got := header.IPv4(quote).DestinationAddress(); got != tcpip.AddrFrom4([4]byte{8, 8, 8, 8}) {
+		t.Fatalf("quoted IPv4 destination = %s; want 8.8.8.8", got)
+	}
+	if got := header.UDP(quote[header.IPv4MinimumSize:]).SourcePort(); got != 12345 {
+		t.Fatalf("quoted UDP source port = %d; want 12345", got)
 	}
 	if got := header.UDP(quote[header.IPv4MinimumSize:]).DestinationPort(); got != 33434 {
 		t.Fatalf("quoted UDP destination port = %d; want 33434", got)

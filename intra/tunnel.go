@@ -270,7 +270,7 @@ func NewTunnel2(fd, linkmtu, tunmtu int, ifaddrs, fakedns string, dtr DefaultDNS
 	udph := NewUDPHandler(ctx, resolver, proxies, bdg)
 	icmph := NewICMPHandler(ctx, resolver, proxies, bdg)
 	hdl := netstack.NewGConnHandler(src, tcph, udph, icmph)
-	ztFlow := &zeroTierFlowPath{}
+	ztFlow := newZeroTierFlowPath(ctx)
 	if h, ok := icmph.(*icmpHandler); ok {
 		h.ztFlow = ztFlow
 	}

@@ -39,6 +39,12 @@ type GICMPErrorHandler interface {
 	UseICMPErrorForwarding(src, dst netip.AddrPort) bool
 }
 
+// GICMPUDPErrorTranslator maps a ZeroTier-translated UDP tuple back to the
+// original TUN tuple quoted by an ICMP error.
+type GICMPUDPErrorTranslator interface {
+	TranslateZeroTierUDPError(src, dst netip.AddrPort) (local, remote netip.AddrPort, ok bool)
+}
+
 type icmpForwarder struct {
 	o string
 	s *stack.Stack
@@ -123,7 +129,70 @@ func ForwardZeroTierICMPErrorFrame(s *stack.Stack, h GICMPHandler, nic tcpip.NIC
 		return false
 	}
 
-	return forwardZeroTierICMPErrorToTUN(s, ip, dst)
+	packet := ip
+	quote := ip[ipHeaderLen+header.ICMPv4MinimumSize:]
+	if translator, ok := h.(GICMPUDPErrorTranslator); ok {
+		if local, target, valid := zeroTierUDPErrorTuple(quote); valid {
+			if appLocal, appTarget, found := translator.TranslateZeroTierUDPError(local, target); found {
+				packet = rewriteZeroTierUDPError(ip, ipHeaderLen, appLocal, appTarget)
+				dst = appLocal.Addr()
+				log.D("zerotier: rewrote ICMPv4 error tuple %s => %s as %s => %s", local, target, appLocal, appTarget)
+			} else {
+				log.D("zerotier: no app UDP flow mapping for ICMP quote %s => %s", local, target)
+			}
+		}
+	}
+	return forwardZeroTierICMPErrorToTUN(s, packet, dst)
+}
+
+func zeroTierUDPErrorTuple(quote []byte) (local, remote netip.AddrPort, ok bool) {
+	if len(quote) < header.IPv4MinimumSize || quote[0]>>4 != 4 {
+		return
+	}
+	ip := header.IPv4(quote)
+	ipHeaderLen := int(ip.HeaderLength())
+	if ip.TransportProtocol() != header.UDPProtocolNumber || ipHeaderLen < header.IPv4MinimumSize || len(quote) < ipHeaderLen+header.UDPMinimumSize {
+		return
+	}
+	udp := header.UDP(quote[ipHeaderLen:])
+	sourceAddress := ip.SourceAddress()
+	localAddr, valid := netip.AddrFromSlice(sourceAddress.AsSlice())
+	if !valid {
+		return
+	}
+	destinationAddress := ip.DestinationAddress()
+	remoteAddr, valid := netip.AddrFromSlice(destinationAddress.AsSlice())
+	if !valid {
+		return
+	}
+	return netip.AddrPortFrom(localAddr, udp.SourcePort()), netip.AddrPortFrom(remoteAddr, udp.DestinationPort()), true
+}
+
+func rewriteZeroTierUDPError(packet []byte, outerHeaderLen int, local, remote netip.AddrPort) []byte {
+	if !local.IsValid() || !remote.IsValid() || !local.Addr().Is4() || !remote.Addr().Is4() {
+		return packet
+	}
+	out := append([]byte(nil), packet...)
+	outerIP := header.IPv4(out)
+	outerIP.SetDestinationAddress(tcpip.AddrFrom4(local.Addr().As4()))
+
+	quote := out[outerHeaderLen+header.ICMPv4MinimumSize:]
+	innerIP := header.IPv4(quote)
+	innerHeaderLen := int(innerIP.HeaderLength())
+	innerIP.SetSourceAddress(tcpip.AddrFrom4(local.Addr().As4()))
+	innerIP.SetDestinationAddress(tcpip.AddrFrom4(remote.Addr().As4()))
+	innerIP.SetChecksum(0)
+	innerIP.SetChecksum(^innerIP.CalculateChecksum())
+	innerUDP := header.UDP(quote[innerHeaderLen:])
+	innerUDP.SetSourcePort(local.Port())
+	innerUDP.SetDestinationPort(remote.Port())
+
+	icmp := header.ICMPv4(out[outerHeaderLen:])
+	icmp.SetChecksum(0)
+	icmp.SetChecksum(^checksum.Checksum(out[outerHeaderLen:], 0))
+	outerIP.SetChecksum(0)
+	outerIP.SetChecksum(^outerIP.CalculateChecksum())
+	return out
 }
 
 func forwardZeroTierICMPErrorToTUN(s *stack.Stack, packet []byte, dst netip.Addr) bool {

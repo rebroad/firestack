@@ -7,11 +7,14 @@
 package intra
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
+	"github.com/celzero/firestack/intra/core"
 	"github.com/celzero/firestack/intra/ipn"
 	"github.com/celzero/firestack/intra/protect"
 	"github.com/celzero/firestack/tunnel"
@@ -26,8 +29,40 @@ type zeroTierConfig struct {
 // destinations covered by an installed ZeroTier route to NIC 2; selection is
 // still gated by the regular flow policy before Dial is called.
 type zeroTierFlowPath struct {
-	mu  sync.RWMutex
-	tun tunnel.Tunnel
+	mu       sync.RWMutex
+	tun      tunnel.Tunnel
+	udpFlows *core.ExpMap[zeroTierUDPFlowKey, zeroTierUDPFlow]
+}
+
+type zeroTierUDPFlowKey struct {
+	local, remote netip.AddrPort
+}
+
+type zeroTierUDPFlow struct {
+	local, remote netip.AddrPort
+}
+
+func newZeroTierFlowPath(ctx context.Context) *zeroTierFlowPath {
+	return &zeroTierFlowPath{
+		udpFlows: core.NewExpiringMapLifetime[zeroTierUDPFlowKey, zeroTierUDPFlow](ctx, "zerotier.udp.icmp", 2*time.Minute),
+	}
+}
+
+func (z *zeroTierFlowPath) trackUDPFlow(egressLocal, egressRemote, appLocal, appRemote netip.AddrPort) {
+	if z == nil || z.udpFlows == nil || !egressLocal.IsValid() || !egressRemote.IsValid() ||
+		!appLocal.IsValid() || !appRemote.IsValid() {
+		return
+	}
+	z.udpFlows.K(zeroTierUDPFlowKey{local: egressLocal, remote: egressRemote},
+		zeroTierUDPFlow{local: appLocal, remote: appRemote}, 2*time.Minute)
+}
+
+func (z *zeroTierFlowPath) appUDPFlow(egressLocal, egressRemote netip.AddrPort) (local, remote netip.AddrPort, ok bool) {
+	if z == nil || z.udpFlows == nil {
+		return
+	}
+	flow, ok := z.udpFlows.V(zeroTierUDPFlowKey{local: egressLocal, remote: egressRemote})
+	return flow.local, flow.remote, ok
 }
 
 func zeroTierFlowID(src, dst netip.AddrPort) string {
