@@ -123,18 +123,41 @@ func ForwardZeroTierICMPErrorFrame(s *stack.Stack, h GICMPHandler, nic tcpip.NIC
 		return false
 	}
 
-	quote := ip[ipHeaderLen+header.ICMPv4MinimumSize:]
-	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		ReserveHeaderBytes: ipHeaderLen + header.ICMPv4MinimumSize,
-		Payload:            buffer.MakeWithData(quote),
+	return forwardZeroTierICMPErrorToTUN(s, ip, dst)
+}
+
+func forwardZeroTierICMPErrorToTUN(s *stack.Stack, packet []byte, dst netip.Addr) bool {
+	source := header.IPv4(packet).SourceAddress()
+	remote, ok := netip.AddrFromSlice(source.AsSlice())
+	if !ok {
+		return false
+	}
+	destination := tcpip.AddrFrom4([4]byte(dst.As4()))
+	route, err := s.FindRoute(settings.NICID, tcpip.Address{}, destination, header.IPv4ProtocolNumber, false)
+	if err != nil {
+		log.W("icmp: v4: zerotier: cannot forward ICMP error to TUN: %v", err)
+		return false
+	}
+	defer route.Release()
+
+	// WriteHeaderIncludedPacket expects the entire IP packet in Data. Keep the
+	// quoted original datagram inside that packet intact; putting the outer IP
+	// and ICMP headers in PacketBuffer header space makes gVisor interpret the
+	// quote as the IP packet and rewrite it, invalidating the ICMP checksum.
+	out := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: int(route.MaxHeaderLength()),
+		Payload:            buffer.MakeWithData(packet),
 	})
-	defer pkt.DecRef()
-	copy(pkt.NetworkHeader().Push(ipHeaderLen), ip[:ipHeaderLen])
-	copy(pkt.TransportHeader().Push(header.ICMPv4MinimumSize), ip[ipHeaderLen:ipHeaderLen+header.ICMPv4MinimumSize])
-	pkt.NICID = nic
-	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
-	pkt.TransportProtocolNumber = header.ICMPv4ProtocolNumber
-	return (&icmpForwarder{o: "zerotier", s: s, h: h}).forwardICMPErrorToTUN(pkt)
+	out.IncRef()
+	defer out.DecRef()
+	out.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	out.TransportProtocolNumber = header.ICMPv4ProtocolNumber
+	if err := route.WriteHeaderIncludedPacket(out); err != nil {
+		log.W("icmp: v4: zerotier: cannot write ICMP error to TUN: %v", err)
+		return false
+	}
+	log.D("icmp: v4: zerotier: forwarded ICMP error to TUN (%s => %s)", remote, dst)
+	return true
 }
 
 // sendICMP: github.com/google/gvisor/blob/8035cf9ed/pkg/tcpip/transport/tcp/testing/context/context.go#L404

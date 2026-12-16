@@ -13,6 +13,7 @@ import (
 	"github.com/celzero/firestack/intra/settings"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -114,21 +115,30 @@ func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 	}
 	defer out.DecRef()
 	outIP := header.IPv4(out.NetworkHeader().Slice())
+	if got := checksum.Checksum(outIP, 0); got != 0xffff {
+		t.Fatalf("outer IPv4 checksum = %#x; want %#x", got, 0xffff)
+	}
 	if got := outIP.SourceAddress(); got != remote {
 		t.Fatalf("ICMP source = %s; want %s", got, remote)
 	}
 	if got := outIP.DestinationAddress(); got != local {
 		t.Fatalf("ICMP destination = %s; want %s", got, local)
 	}
-	payload, ok := out.Data().PullUp(header.ICMPv4MinimumSize + header.IPv4MinimumSize + header.UDPMinimumSize)
+	payload, ok := out.Data().PullUp(out.Data().Size())
 	if !ok {
 		t.Fatal("ICMP packet payload is too short")
+	}
+	if got := checksum.Checksum(payload, 0); got != 0xffff {
+		t.Fatalf("outer ICMP checksum = %#x; want %#x", got, 0xffff)
 	}
 	outICMP := header.ICMPv4(payload[:header.ICMPv4MinimumSize])
 	if got := outICMP.Type(); got != header.ICMPv4TimeExceeded {
 		t.Fatalf("ICMP type = %d; want Time Exceeded", got)
 	}
 	quote := payload[header.ICMPv4MinimumSize:]
+	if got := header.IPv4(quote).TotalLength(); got != uint16(len(inner)) {
+		t.Fatalf("quoted IPv4 total length = %d; want %d", got, len(inner))
+	}
 	if got := header.UDP(quote[header.IPv4MinimumSize:]).DestinationPort(); got != 33434 {
 		t.Fatalf("quoted UDP destination port = %d; want 33434", got)
 	}
