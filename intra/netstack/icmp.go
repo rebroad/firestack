@@ -68,6 +68,69 @@ func newIcmpForwarder(owner string, s *stack.Stack, h GICMPHandler) *icmpForward
 	return &icmpForwarder{owner, s, h}
 }
 
+// ForwardZeroTierICMPErrorFrame forwards selected IPv4 ICMP errors received
+// from a ZeroTier NIC to the Android TUN. gVisor consumes time-exceeded and
+// other ICMP errors before dispatching them to the registered transport
+// handler, so this must run on the Ethernet frame before it enters the stack.
+func ForwardZeroTierICMPErrorFrame(s *stack.Stack, h GICMPHandler, nic tcpip.NICID, frame []byte) bool {
+	if s == nil || core.IsNil(h) || len(frame) < header.EthernetMinimumSize+header.IPv4MinimumSize+header.ICMPv4MinimumSize {
+		return false
+	}
+	if header.Ethernet(frame).Type() != header.IPv4ProtocolNumber {
+		return false
+	}
+
+	ip := frame[header.EthernetMinimumSize:]
+	if ip[0]>>4 != 4 {
+		return false
+	}
+	ipHdr := header.IPv4(ip)
+	ipHeaderLen := int(ipHdr.HeaderLength())
+	ipTotalLen := int(ipHdr.TotalLength())
+	if ipHeaderLen < header.IPv4MinimumSize || ipTotalLen < ipHeaderLen+header.ICMPv4MinimumSize || ipTotalLen > len(ip) ||
+		ipHdr.FragmentOffset() != 0 || ipHdr.Flags()&header.IPv4FlagMoreFragments != 0 ||
+		ipHdr.TransportProtocol() != header.ICMPv4ProtocolNumber {
+		return false
+	}
+	ip = ip[:ipTotalLen]
+	if checksum.Checksum(ip[:ipHeaderLen], 0) != 0xffff || checksum.Checksum(ip[ipHeaderLen:], 0) != 0xffff {
+		return false
+	}
+	icmpHdr := header.ICMPv4(ip[ipHeaderLen:])
+	switch icmpHdr.Type() {
+	case header.ICMPv4TimeExceeded, header.ICMPv4DstUnreachable, header.ICMPv4ParamProblem:
+	default:
+		return false
+	}
+	sourceAddress := ipHdr.SourceAddress()
+	remote, ok := netip.AddrFromSlice(sourceAddress.AsSlice())
+	if !ok {
+		return false
+	}
+	destinationAddress := ipHdr.DestinationAddress()
+	dst, ok := netip.AddrFromSlice(destinationAddress.AsSlice())
+	if !ok {
+		return false
+	}
+	forwarder, ok := h.(GICMPErrorHandler)
+	if !ok || !forwarder.UseICMPErrorForwarding(netip.AddrPortFrom(remote, 0), netip.AddrPortFrom(dst, 0)) {
+		return false
+	}
+
+	quote := ip[ipHeaderLen+header.ICMPv4MinimumSize:]
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: ipHeaderLen + header.ICMPv4MinimumSize,
+		Payload:            buffer.MakeWithData(quote),
+	})
+	defer pkt.DecRef()
+	copy(pkt.NetworkHeader().Push(ipHeaderLen), ip[:ipHeaderLen])
+	copy(pkt.TransportHeader().Push(header.ICMPv4MinimumSize), ip[ipHeaderLen:ipHeaderLen+header.ICMPv4MinimumSize])
+	pkt.NICID = nic
+	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	pkt.TransportProtocolNumber = header.ICMPv4ProtocolNumber
+	return (&icmpForwarder{o: "zerotier", s: s, h: h}).forwardICMPErrorToTUN(pkt)
+}
+
 // sendICMP: github.com/google/gvisor/blob/8035cf9ed/pkg/tcpip/transport/tcp/testing/context/context.go#L404
 // parseICMP: github.com/google/gvisor/blob/8035cf9ed/pkg/tcpip/header/parse/parse.go#L194
 // makeICMP: github.com/google/gvisor/blob/8035cf9ed/pkg/tcpip/tests/integration/iptables_test.go#L2100

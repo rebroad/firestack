@@ -16,11 +16,14 @@ import (
 
 	"github.com/celzero/firestack/intra/core"
 	"github.com/celzero/firestack/intra/netstack"
+	"github.com/celzero/firestack/intra/settings"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
 type frameRecorder struct{ frames chan []byte }
@@ -46,6 +49,9 @@ func (e *echoResponder) Ping([]byte, netip.AddrPort, netip.AddrPort) bool {
 	return true
 }
 func (*echoResponder) UseDefaultEchoReply(netip.AddrPort, netip.AddrPort) bool { return true }
+func (*echoResponder) UseICMPErrorForwarding(_, dst netip.AddrPort) bool {
+	return dst.Addr() == netip.MustParseAddr("192.168.194.7")
+}
 
 func (r *packetRecorder) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, _ *stack.PacketBuffer) {
 	r.protocol, r.called = protocol, true
@@ -347,6 +353,140 @@ func TestZeroTierUDPFlowEmitsRoutedEthernetFrame(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no Ethernet frame emitted by ZeroTier UDP route")
+	}
+}
+
+func TestInjectZeroTierICMPTimeExceededForwardsToTun(t *testing.T) {
+	const (
+		nwid      = "0123456789abcdef"
+		localMAC  = "02:00:00:00:00:07"
+		remoteMAC = "02:00:00:00:00:03"
+	)
+	s := netstack.NewNetstack()
+	defer s.Close()
+	tun := channel.New(4, 1500, "")
+	if err := s.CreateNIC(settings.NICID, tun); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSpoofing(settings.NICID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPromiscuousMode(settings.NICID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddProtocolAddress(settings.NICID, tcpip.ProtocolAddress{
+		Protocol: header.IPv4ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{
+			Address:   tcpip.AddrFrom4([4]byte{10, 111, 222, 1}),
+			PrefixLen: 24,
+		},
+	}, stack.AddressProperties{PEB: stack.CanBePrimaryEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRouteTable(netstack.DefaultRoutes())
+
+	gt := &gtunnel{
+		stack: s,
+		hdl:   netstack.NewGConnHandler(nil, nil, nil, &echoResponder{}),
+	}
+	bridge := &frameRecorder{frames: make(chan []byte, 1)}
+	ztEP, err := newZeroTierEndpoint(nwid, localMAC, 1500, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ztNIC tcpip.NICID = 2
+	if err := s.CreateNIC(ztNIC, ztEP); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSpoofing(ztNIC, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPromiscuousMode(ztNIC, true); err != nil {
+		t.Fatal(err)
+	}
+	ztAddress := netip.MustParsePrefix("192.168.194.7/24")
+	if err := s.AddProtocolAddress(ztNIC, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4([4]byte{192, 168, 194, 7}), PrefixLen: 24},
+	}, stack.AddressProperties{PEB: stack.CanBePrimaryEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	ztRoute := tcpip.Route{Destination: tcpipSubnet(ztAddress.Masked()), NIC: ztNIC}
+	gt.ztNets = map[string]*zeroTierNetwork{nwid: {
+		nicID:     ztNIC,
+		ep:        ztEP,
+		addresses: []netip.Prefix{ztAddress},
+		routes:    []zeroTierRoute{{route: ztRoute, networkID: nwid, prefix: ztAddress.Masked()}},
+	}}
+	s.SetRouteTable(append(netstack.DefaultRoutes(), ztRoute))
+
+	inner := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize)
+	innerIP := header.IPv4(inner)
+	innerIP.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(inner)),
+		TTL:         1,
+		Protocol:    uint8(udp.ProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4([4]byte{192, 168, 194, 7}),
+		DstAddr:     tcpip.AddrFrom4([4]byte{8, 8, 8, 8}),
+	})
+	innerIP.SetChecksum(^innerIP.CalculateChecksum())
+	header.UDP(inner[header.IPv4MinimumSize:]).Encode(&header.UDPFields{
+		SrcPort: 40000,
+		DstPort: 33434,
+		Length:  header.UDPMinimumSize,
+	})
+
+	ip := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize+len(inner))
+	ipHdr := header.IPv4(ip)
+	ipHdr.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(ip)),
+		TTL:         64,
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4([4]byte{192, 168, 194, 3}),
+		DstAddr:     tcpip.AddrFrom4([4]byte{192, 168, 194, 7}),
+	})
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+	icmpHdr := header.ICMPv4(ip[header.IPv4MinimumSize : header.IPv4MinimumSize+header.ICMPv4MinimumSize])
+	icmpHdr.SetType(header.ICMPv4TimeExceeded)
+	icmpHdr.SetCode(header.ICMPv4TTLExceeded)
+	copy(ip[header.IPv4MinimumSize+header.ICMPv4MinimumSize:], inner)
+	icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, checksum.Checksum(inner, 0)))
+
+	frame := make([]byte, header.EthernetMinimumSize+len(ip))
+	remoteMACBytes, _ := net.ParseMAC(remoteMAC)
+	localMACBytes, _ := net.ParseMAC(localMAC)
+	header.Ethernet(frame).Encode(&header.EthernetFields{
+		SrcAddr: tcpip.LinkAddress(remoteMACBytes),
+		DstAddr: tcpip.LinkAddress(localMACBytes),
+		Type:    header.IPv4ProtocolNumber,
+	})
+	copy(frame[header.EthernetMinimumSize:], ip)
+	if err := gt.injectZeroTierFrame(nwid, frame); err != nil {
+		t.Fatal(err)
+	}
+
+	out := tun.Read()
+	if out == nil {
+		t.Fatal("ZeroTier ICMP error did not reach the TUN NIC")
+	}
+	defer out.DecRef()
+	outIP := header.IPv4(out.NetworkHeader().Slice())
+	if got := outIP.SourceAddress(); got != tcpip.AddrFrom4([4]byte{192, 168, 194, 3}) {
+		t.Fatalf("ICMP source = %s; want 192.168.194.3", got)
+	}
+	if got := outIP.DestinationAddress(); got != tcpip.AddrFrom4([4]byte{192, 168, 194, 7}) {
+		t.Fatalf("ICMP destination = %s; want 192.168.194.7", got)
+	}
+	payload, ok := out.Data().PullUp(header.ICMPv4MinimumSize + header.IPv4MinimumSize + header.UDPMinimumSize)
+	if !ok {
+		t.Fatal("ICMP packet payload is too short")
+	}
+	if got := header.ICMPv4(payload[:header.ICMPv4MinimumSize]).Type(); got != header.ICMPv4TimeExceeded {
+		t.Fatalf("ICMP type = %d; want Time Exceeded", got)
+	}
+	quote := payload[header.ICMPv4MinimumSize:]
+	if got := header.UDP(quote[header.IPv4MinimumSize:]).DestinationPort(); got != 33434 {
+		t.Fatalf("quoted UDP destination port = %d; want 33434", got)
 	}
 }
 

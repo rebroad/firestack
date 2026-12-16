@@ -452,6 +452,9 @@ func (t *gtunnel) injectZeroTierFrame(networkID string, frame []byte) error {
 	if network == nil {
 		return errors.New("zerotier network is not configured")
 	}
+	if t.hdl != nil && netstack.ForwardZeroTierICMPErrorFrame(t.stack, t.hdl.ICMP(), network.nicID, frame) {
+		return nil
+	}
 	return network.ep.injectFrame(frame)
 }
 

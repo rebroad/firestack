@@ -57,7 +57,6 @@ func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 
 	local := tcpip.AddrFrom4([4]byte{192, 168, 194, 7})
 	remote := tcpip.AddrFrom4([4]byte{192, 168, 194, 3})
-	id := stack.TransportEndpointID{LocalAddress: local, RemoteAddress: remote}
 	inner := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize)
 	innerIP := header.IPv4(inner)
 	innerIP.Encode(&header.IPv4Fields{
@@ -93,8 +92,19 @@ func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 	icmpHeader.SetCode(header.ICMPv4TTLExceeded)
 	icmpHeader.SetChecksum(header.ICMPv4Checksum(icmpHeader, pkt.Data().Checksum()))
 
-	forwarder := newIcmpForwarder("icmp-error-test", s, icmpErrorTestHandler{})
-	if !forwarder.reply4(id, pkt) {
+	raw := append([]byte(nil), pkt.NetworkHeader().Slice()...)
+	raw = append(raw, pkt.TransportHeader().Slice()...)
+	quoted := pkt.Data().ToBuffer()
+	raw = append(raw, quoted.Flatten()...)
+	quoted.Release()
+	frame := make([]byte, header.EthernetMinimumSize+len(raw))
+	header.Ethernet(frame).Encode(&header.EthernetFields{
+		SrcAddr: tcpip.LinkAddress([]byte{2, 0, 0, 0, 0, 3}),
+		DstAddr: tcpip.LinkAddress([]byte{2, 0, 0, 0, 0, 7}),
+		Type:    header.IPv4ProtocolNumber,
+	})
+	copy(frame[header.EthernetMinimumSize:], raw)
+	if !ForwardZeroTierICMPErrorFrame(s, icmpErrorTestHandler{}, pkt.NICID, frame) {
 		t.Fatal("ZeroTier ICMP error was not forwarded")
 	}
 
