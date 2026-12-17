@@ -318,7 +318,7 @@ func (h *baseHandler) forward(local, remote net.Conn, smm *FlowSummary) {
 	// a no-op) by unwrapping the underlying remote conn from rwext.
 	if r, ok := remote.(rwext); ok {
 		isrwext = true
-		if timeoutsecs, didSet = r.SetTimeout(); didSet || timeoutsecs <= 0 {
+		if timeoutsecs, didSet = r.SetTimeout(); didSet || (timeoutsecs <= 0 && !r.SupportsHopLimit()) {
 			remote = r.Unwrap() // c may be *net.TCPConn or *demuxconn or *dialers.retrier|splitter
 		}
 	}

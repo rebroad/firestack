@@ -14,6 +14,7 @@ import (
 
 	"github.com/celzero/firestack/intra/core"
 	"github.com/celzero/firestack/intra/settings"
+	"golang.org/x/sys/unix"
 )
 
 // rwext wraps MinConn and extends deadline to minimum(min, settings.DialerOpts)
@@ -65,12 +66,48 @@ func (rw rwext) WriteWithHopLimit(b []byte, hopLimit uint8, hasHopLimit bool) (i
 	if writer, ok := rw.Conn.(core.HopLimitWriter); ok {
 		return writer.WriteWithHopLimit(b, hopLimit, hasHopLimit)
 	}
+	if c, ok := rw.Conn.(*net.UDPConn); ok && hasHopLimit {
+		if err := setUDPConnHopLimit(c, hopLimit); err != nil {
+			return 0, err
+		}
+	}
 	return rw.Conn.Write(b)
 }
 
 func (rw rwext) SupportsHopLimit() bool {
-	_, ok := rw.Conn.(core.HopLimitWriter)
+	if _, ok := rw.Conn.(core.HopLimitWriter); ok {
+		return true
+	}
+	_, ok := rw.Conn.(*net.UDPConn)
 	return ok
+}
+
+// setUDPConnHopLimit preserves the TUN packet's IP TTL/hop limit on its
+// corresponding egress UDP datagram. The connection is flow-scoped, so setting
+// the socket option immediately before its serialized write preserves each
+// packet's value without changing unrelated flows.
+func setUDPConnHopLimit(c *net.UDPConn, hopLimit uint8) error {
+	remote, ok := c.RemoteAddr().(*net.UDPAddr)
+	if !ok || remote == nil || remote.IP == nil {
+		return syscall.EINVAL
+	}
+	level, option := unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS
+	if remote.IP.To4() != nil {
+		level, option = unix.IPPROTO_IP, unix.IP_TTL
+	} else if remote.IP.To16() == nil {
+		return syscall.EINVAL
+	}
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) {
+		sockErr = unix.SetsockoptInt(int(fd), level, option, int(hopLimit))
+	}); err != nil {
+		return err
+	}
+	return sockErr
 }
 
 // ReadFrom implements core.RetrierConn.
