@@ -24,14 +24,16 @@ import (
 const maxTracerouteTTL = 64
 
 type udpErrorMonitor struct {
-	conn    *net.UDPConn
-	gconn   *netstack.GUDPConn
-	hop     atomic.Uint32
-	mu      sync.Mutex
-	started bool
-	closed  bool
-	stop    chan struct{}
-	done    chan struct{}
+	conn        *net.UDPConn
+	gconn       *netstack.GUDPConn
+	hop         atomic.Uint32
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	errorEvents atomic.Uint32
+	ttlExceeded atomic.Uint32
+	stop        chan struct{}
+	done        chan struct{}
 }
 
 func newUDPErrorMonitor(gconn *netstack.GUDPConn, conn *net.UDPConn) *udpErrorMonitor {
@@ -92,6 +94,11 @@ func (m *udpErrorMonitor) Close() {
 	done := m.done
 	m.mu.Unlock()
 	<-done
+	if m.errorEvents.Load() == 0 {
+		log.D("udp: traceroute: no socket error-queue events for ttl %d => %s", m.hop.Load(), m.conn.RemoteAddr())
+	} else {
+		log.D("udp: traceroute: read %d socket error-queue event(s), TTL exceeded %d for ttl %d => %s", m.errorEvents.Load(), m.ttlExceeded.Load(), m.hop.Load(), m.conn.RemoteAddr())
+	}
 }
 
 func (m *udpErrorMonitor) run() {
@@ -115,8 +122,11 @@ func (m *udpErrorMonitor) run() {
 			}
 			if exceeded {
 				if ttl := uint8(m.hop.Load()); ttl > 0 {
+					m.ttlExceeded.Add(1)
 					log.D("udp: traceroute: received TTL exceeded from %s for ttl %d", hop, ttl)
-					m.gconn.ForwardUDPTimeExceeded(hop, ttl)
+					if !m.gconn.ForwardUDPTimeExceeded(hop, ttl) {
+						log.W("udp: traceroute: could not forward TTL exceeded from %s for ttl %d", hop, ttl)
+					}
 				}
 			}
 		}
@@ -144,7 +154,19 @@ func (m *udpErrorMonitor) readTTLExceeded() (netip.Addr, bool, error) {
 	if err != nil {
 		return netip.Addr{}, false, err
 	}
+	if len(cmsgs) > 0 {
+		m.errorEvents.Add(1)
+	}
 	hop, exceeded := ipv4TTLExceededHop(cmsgs)
+	if !exceeded {
+		for _, cmsg := range cmsgs {
+			if cmsg.Header.Level != unix.IPPROTO_IP || cmsg.Header.Type != unix.IP_RECVERR || len(cmsg.Data) < 7 {
+				continue
+			}
+			data := cmsg.Data
+			log.D("udp: traceroute: socket error-queue event origin=%d type=%d code=%d dataLen=%d", data[4], data[5], data[6], len(data))
+		}
+	}
 	return hop, exceeded, nil
 }
 
