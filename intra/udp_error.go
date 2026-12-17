@@ -73,6 +73,7 @@ func (m *udpErrorMonitor) observeProbe(hopLimit uint8) {
 	m.stop = make(chan struct{})
 	m.done = make(chan struct{})
 	m.started = true
+	log.D("udp: traceroute: IP_RECVERR monitoring enabled for %s => %s (ttl %d)", m.conn.LocalAddr(), m.conn.RemoteAddr(), hopLimit)
 	core.Go("udp.traceroute.errors", m.run)
 }
 
@@ -114,6 +115,7 @@ func (m *udpErrorMonitor) run() {
 			}
 			if exceeded {
 				if ttl := uint8(m.hop.Load()); ttl > 0 {
+					log.D("udp: traceroute: received TTL exceeded from %s for ttl %d", hop, ttl)
 					m.gconn.ForwardUDPTimeExceeded(hop, ttl)
 				}
 			}

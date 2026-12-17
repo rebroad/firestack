@@ -68,6 +68,9 @@ func (rw rwext) WriteWithHopLimit(b []byte, hopLimit uint8, hasHopLimit bool) (i
 		return writer.WriteWithHopLimit(b, hopLimit, hasHopLimit)
 	}
 	if c, ok := rw.Conn.(*net.UDPConn); ok && hasHopLimit {
+		if hopLimit > 0 && hopLimit < maxTracerouteTTL {
+			log.D("udp: traceroute: sending low-TTL probe (ttl %d) on %s => %s", hopLimit, c.LocalAddr(), c.RemoteAddr())
+		}
 		if err := setUDPConnHopLimit(c, hopLimit); err != nil {
 			return 0, err
 		}

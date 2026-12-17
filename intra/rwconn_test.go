@@ -38,12 +38,16 @@ func TestRWExtWriteWithHopLimitDirectUDP(t *testing.T) {
 			}
 			defer client.Close()
 
-			rw := rwext{Conn: client}
+			var observedProbe uint8
+			rw := rwext{Conn: client, onUDPProbe: func(ttl uint8) { observedProbe = ttl }}
 			if !rw.SupportsHopLimit() {
 				t.Fatal("direct UDP socket does not report hop-limit support")
 			}
 			if _, err := rw.WriteWithHopLimit([]byte("probe"), 7, true); err != nil {
 				t.Fatalf("write with hop limit: %v", err)
+			}
+			if tt.wantV4 && observedProbe != 7 {
+				t.Fatalf("observed traceroute TTL = %d, want 7", observedProbe)
 			}
 
 			if err := listener.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
