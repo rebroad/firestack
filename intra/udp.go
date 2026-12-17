@@ -125,7 +125,7 @@ func (h *udpHandler) ReverseProxy(gconn *netstack.GUDPConn, in net.Conn, to, fro
 	}
 
 	core.Go("udp.reverse:"+cid, func() {
-		h.forward(gconn, rwext{in, udptimeout}, smm)
+		h.forward(gconn, rwext{Conn: in, minidle: udptimeout}, smm)
 	})
 	return true
 }
@@ -198,11 +198,21 @@ func (h *udpHandler) proxy(gconn *netstack.GUDPConn, src, dst netip.AddrPort, dm
 
 	h.loopAssoc(smm)
 
+	remoteWriter := rwext{Conn: remote, minidle: udptimeout}
+	var errorMonitor *udpErrorMonitor
+	if c, ok := remote.(*net.UDPConn); ok && smm.PID == ipn.Exit && smm.RPID == "" {
+		errorMonitor = newUDPErrorMonitor(gconn, c)
+		remoteWriter.onUDPProbe = errorMonitor.observeProbe
+	}
+
 	cid := smm.ID
 	core.Go("udp.forward."+cid, func() {
 		defer h.loopUnassoc(smm)
+		if errorMonitor != nil {
+			defer errorMonitor.Close()
+		}
 		h.flowing(smm)
-		h.forward(gconn, rwext{remote, udptimeout}, smm)
+		h.forward(gconn, remoteWriter, smm)
 	})
 	return true // ok
 }

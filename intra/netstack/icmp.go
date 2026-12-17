@@ -142,7 +142,7 @@ func ForwardZeroTierICMPErrorFrame(s *stack.Stack, h GICMPHandler, nic tcpip.NIC
 			}
 		}
 	}
-	return forwardZeroTierICMPErrorToTUN(s, packet, dst)
+	return forwardICMPv4ErrorToTUN(s, packet, dst)
 }
 
 func zeroTierUDPErrorTuple(quote []byte) (local, remote netip.AddrPort, ok bool) {
@@ -195,7 +195,55 @@ func rewriteZeroTierUDPError(packet []byte, outerHeaderLen int, local, remote ne
 	return out
 }
 
-func forwardZeroTierICMPErrorToTUN(s *stack.Stack, packet []byte, dst netip.Addr) bool {
+// ForwardUDPTimeExceeded synthesizes an ICMPv4 Time Exceeded response for a
+// low-TTL UDP probe and writes it through the Android TUN endpoint.
+func (g *GUDPConn) ForwardUDPTimeExceeded(hop netip.Addr, hopLimit uint8) bool {
+	if g == nil || g.stack == nil || !hop.IsValid() || !hop.Is4() || hop.IsUnspecified() || hopLimit == 0 {
+		return false
+	}
+	src := g.src.Addr().Unmap()
+	dst := g.dst.Addr().Unmap()
+	if !src.IsValid() || !src.Is4() || !dst.IsValid() || !dst.Is4() {
+		return false
+	}
+
+	quoted := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize)
+	quotedIP := header.IPv4(quoted)
+	quotedIP.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(quoted)),
+		TTL:         hopLimit,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(src.As4()),
+		DstAddr:     tcpip.AddrFrom4(dst.As4()),
+	})
+	quotedIP.SetChecksum(^quotedIP.CalculateChecksum())
+	quotedUDP := header.UDP(quoted[header.IPv4MinimumSize:])
+	quotedUDP.Encode(&header.UDPFields{
+		SrcPort: g.src.Port(),
+		DstPort: g.dst.Port(),
+		Length:  header.UDPMinimumSize,
+	})
+
+	packet := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize+len(quoted))
+	outerIP := header.IPv4(packet)
+	outerIP.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(packet)),
+		TTL:         64,
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(hop.As4()),
+		DstAddr:     tcpip.AddrFrom4(src.As4()),
+	})
+	icmp := header.ICMPv4(packet[header.IPv4MinimumSize:])
+	icmp.SetType(header.ICMPv4TimeExceeded)
+	icmp.SetCode(header.ICMPv4TTLExceeded)
+	copy(packet[header.IPv4MinimumSize+header.ICMPv4MinimumSize:], quoted)
+	icmp.SetChecksum(^checksum.Checksum(packet[header.IPv4MinimumSize:], 0))
+	outerIP.SetChecksum(^outerIP.CalculateChecksum())
+
+	return forwardICMPv4ErrorToTUN(g.stack, packet, src)
+}
+
+func forwardICMPv4ErrorToTUN(s *stack.Stack, packet []byte, dst netip.Addr) bool {
 	source := header.IPv4(packet).SourceAddress()
 	remote, ok := netip.AddrFromSlice(source.AsSlice())
 	if !ok {
@@ -204,7 +252,7 @@ func forwardZeroTierICMPErrorToTUN(s *stack.Stack, packet []byte, dst netip.Addr
 	destination := tcpip.AddrFrom4([4]byte(dst.As4()))
 	route, err := s.FindRoute(settings.NICID, tcpip.Address{}, destination, header.IPv4ProtocolNumber, false)
 	if err != nil {
-		log.W("icmp: v4: zerotier: cannot forward ICMP error to TUN: %v", err)
+		log.W("icmp: v4: cannot forward ICMP error to TUN: %v", err)
 		return false
 	}
 	defer route.Release()
@@ -222,10 +270,10 @@ func forwardZeroTierICMPErrorToTUN(s *stack.Stack, packet []byte, dst netip.Addr
 	out.NetworkProtocolNumber = header.IPv4ProtocolNumber
 	out.TransportProtocolNumber = header.ICMPv4ProtocolNumber
 	if err := route.WriteHeaderIncludedPacket(out); err != nil {
-		log.W("icmp: v4: zerotier: cannot write ICMP error to TUN: %v", err)
+		log.W("icmp: v4: cannot write ICMP error to TUN: %v", err)
 		return false
 	}
-	log.D("icmp: v4: zerotier: forwarded ICMP error to TUN (%s => %s)", remote, dst)
+	log.D("icmp: v4: forwarded ICMP error to TUN (%s => %s)", remote, dst)
 	return true
 }
 

@@ -20,8 +20,9 @@ import (
 // rwext wraps MinConn and extends deadline to minimum(min, settings.DialerOpts)
 // on every read and write.
 type rwext struct {
-	net.Conn        // underlying conn
-	minidle  uint32 // min idle timeout in secs
+	net.Conn               // underlying conn
+	minidle    uint32      // min idle timeout in secs
+	onUDPProbe func(uint8) // called before sending a low-TTL UDP probe
 }
 
 // TODO? var _ core.DuplexCloser = (*rwext)(nil)
@@ -69,6 +70,9 @@ func (rw rwext) WriteWithHopLimit(b []byte, hopLimit uint8, hasHopLimit bool) (i
 	if c, ok := rw.Conn.(*net.UDPConn); ok && hasHopLimit {
 		if err := setUDPConnHopLimit(c, hopLimit); err != nil {
 			return 0, err
+		}
+		if rw.onUDPProbe != nil {
+			rw.onUDPProbe(hopLimit)
 		}
 	}
 	return rw.Conn.Write(b)

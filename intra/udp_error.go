@@ -1,0 +1,167 @@
+// Copyright (c) 2026 RethinkDNS and its authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+package intra
+
+import (
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/celzero/firestack/intra/core"
+	"github.com/celzero/firestack/intra/log"
+	"github.com/celzero/firestack/intra/netstack"
+	"golang.org/x/sys/unix"
+)
+
+const maxTracerouteTTL = 64
+
+type udpErrorMonitor struct {
+	conn    *net.UDPConn
+	gconn   *netstack.GUDPConn
+	hop     atomic.Uint32
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func newUDPErrorMonitor(gconn *netstack.GUDPConn, conn *net.UDPConn) *udpErrorMonitor {
+	return &udpErrorMonitor{gconn: gconn, conn: conn}
+}
+
+// observeProbe arms Linux's UDP error queue only for low-TTL probes. Ordinary
+// UDP flows therefore do not create an error-polling goroutine.
+func (m *udpErrorMonitor) observeProbe(hopLimit uint8) {
+	if hopLimit == 0 || hopLimit >= maxTracerouteTTL {
+		return
+	}
+	m.hop.Store(uint32(hopLimit))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.started || m.closed {
+		return
+	}
+	remote, ok := m.conn.RemoteAddr().(*net.UDPAddr)
+	if !ok || remote == nil || remote.IP.To4() == nil {
+		return // this forwarding path currently handles IPv4 traceroute only
+	}
+	raw, err := m.conn.SyscallConn()
+	if err != nil {
+		log.W("udp: traceroute: cannot access socket error queue: %v", err)
+		return
+	}
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) {
+		sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVERR, 1)
+	}); err != nil {
+		log.W("udp: traceroute: cannot enable IP_RECVERR: %v", err)
+		return
+	}
+	if sockErr != nil {
+		log.W("udp: traceroute: cannot enable IP_RECVERR: %v", sockErr)
+		return
+	}
+	m.stop = make(chan struct{})
+	m.done = make(chan struct{})
+	m.started = true
+	core.Go("udp.traceroute.errors", m.run)
+}
+
+func (m *udpErrorMonitor) Close() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	if !m.started {
+		m.mu.Unlock()
+		return
+	}
+	close(m.stop)
+	done := m.done
+	m.mu.Unlock()
+	<-done
+}
+
+func (m *udpErrorMonitor) run() {
+	defer close(m.done)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-ticker.C:
+		}
+		for {
+			hop, exceeded, err := m.readTTLExceeded()
+			if err != nil {
+				if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+					log.W("udp: traceroute: error queue read failed: %v", err)
+				}
+				break
+			}
+			if exceeded {
+				if ttl := uint8(m.hop.Load()); ttl > 0 {
+					m.gconn.ForwardUDPTimeExceeded(hop, ttl)
+				}
+			}
+		}
+	}
+}
+
+func (m *udpErrorMonitor) readTTLExceeded() (netip.Addr, bool, error) {
+	raw, err := m.conn.SyscallConn()
+	if err != nil {
+		return netip.Addr{}, false, err
+	}
+	var oob [256]byte
+	var payload [1]byte
+	var oobn int
+	var recvErr error
+	if err := raw.Control(func(fd uintptr) {
+		_, oobn, _, _, recvErr = unix.Recvmsg(int(fd), payload[:], oob[:], unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
+	}); err != nil {
+		return netip.Addr{}, false, err
+	}
+	if recvErr != nil {
+		return netip.Addr{}, false, recvErr
+	}
+	cmsgs, err := unix.ParseSocketControlMessage(oob[:oobn])
+	if err != nil {
+		return netip.Addr{}, false, err
+	}
+	hop, exceeded := ipv4TTLExceededHop(cmsgs)
+	return hop, exceeded, nil
+}
+
+func ipv4TTLExceededHop(cmsgs []unix.SocketControlMessage) (netip.Addr, bool) {
+	for _, cmsg := range cmsgs {
+		if cmsg.Header.Level != unix.IPPROTO_IP || cmsg.Header.Type != unix.IP_RECVERR || len(cmsg.Data) < 24 {
+			continue
+		}
+		data := cmsg.Data
+		if data[4] != unix.SO_EE_ORIGIN_ICMP || data[5] != 11 || data[6] != 0 {
+			continue
+		}
+		offender := data[16:] // struct sock_extended_err followed by sockaddr_in
+		if len(offender) < 8 || binary.NativeEndian.Uint16(offender[:2]) != unix.AF_INET {
+			continue
+		}
+		var addr [4]byte
+		copy(addr[:], offender[4:8])
+		return netip.AddrFrom4(addr), true
+	}
+	return netip.Addr{}, false
+}

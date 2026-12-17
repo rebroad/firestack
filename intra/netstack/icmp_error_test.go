@@ -162,3 +162,82 @@ func TestZeroTierICMPTimeExceededIsForwardedToTun(t *testing.T) {
 		t.Fatalf("network protocol = %d; want IPv4", got)
 	}
 }
+
+func TestDirectUDPTimeExceededIsForwardedToTun(t *testing.T) {
+	s := NewNetstack()
+	defer s.Close()
+
+	tun := channel.New(1, 1500, "")
+	if err := s.CreateNIC(settings.NICID, tun); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSpoofing(settings.NICID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPromiscuousMode(settings.NICID, true); err != nil {
+		t.Fatal(err)
+	}
+	appLocal := netip.MustParseAddrPort("10.111.222.3:40000")
+	target := netip.MustParseAddrPort("8.8.8.8:33434")
+	if err := s.AddProtocolAddress(settings.NICID, tcpip.ProtocolAddress{
+		Protocol: header.IPv4ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{
+			Address:   tcpip.AddrFrom4([4]byte{10, 111, 222, 3}),
+			PrefixLen: 32,
+		},
+	}, stack.AddressProperties{PEB: stack.CanBePrimaryEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRouteTable(DefaultRoutes())
+
+	gconn := &GUDPConn{stack: s, src: appLocal, dst: target}
+	hop := netip.MustParseAddr("10.1.20.1")
+	if !gconn.ForwardUDPTimeExceeded(hop, 1) {
+		t.Fatal("ICMP Time Exceeded was not forwarded")
+	}
+
+	out := tun.Read()
+	if out == nil {
+		t.Fatal("no ICMP error reached the TUN NIC")
+	}
+	defer out.DecRef()
+	outIP := header.IPv4(out.NetworkHeader().Slice())
+	if got := checksum.Checksum(outIP, 0); got != 0xffff {
+		t.Fatalf("outer IPv4 checksum = %#x; want %#x", got, 0xffff)
+	}
+	if got := outIP.SourceAddress(); got != tcpip.AddrFrom4(hop.As4()) {
+		t.Fatalf("ICMP source = %s; want %s", got, hop)
+	}
+	if got := outIP.DestinationAddress(); got != tcpip.AddrFrom4(appLocal.Addr().As4()) {
+		t.Fatalf("ICMP destination = %s; want %s", got, appLocal.Addr())
+	}
+	payload, ok := out.Data().PullUp(out.Data().Size())
+	if !ok {
+		t.Fatal("ICMP packet payload is too short")
+	}
+	if got := checksum.Checksum(payload, 0); got != 0xffff {
+		t.Fatalf("outer ICMP checksum = %#x; want %#x", got, 0xffff)
+	}
+	outICMP := header.ICMPv4(payload[:header.ICMPv4MinimumSize])
+	if got := outICMP.Type(); got != header.ICMPv4TimeExceeded {
+		t.Fatalf("ICMP type = %d; want Time Exceeded", got)
+	}
+	quote := payload[header.ICMPv4MinimumSize:]
+	quotedIP := header.IPv4(quote)
+	if got := quotedIP.TTL(); got != 1 {
+		t.Fatalf("quoted TTL = %d; want 1", got)
+	}
+	if got := quotedIP.SourceAddress(); got != tcpip.AddrFrom4(appLocal.Addr().As4()) {
+		t.Fatalf("quoted source = %s; want %s", got, appLocal.Addr())
+	}
+	if got := quotedIP.DestinationAddress(); got != tcpip.AddrFrom4(target.Addr().As4()) {
+		t.Fatalf("quoted destination = %s; want %s", got, target.Addr())
+	}
+	quotedUDP := header.UDP(quote[header.IPv4MinimumSize:])
+	if got := quotedUDP.SourcePort(); got != appLocal.Port() {
+		t.Fatalf("quoted UDP source port = %d; want %d", got, appLocal.Port())
+	}
+	if got := quotedUDP.DestinationPort(); got != target.Port() {
+		t.Fatalf("quoted UDP destination port = %d; want %d", got, target.Port())
+	}
+}
