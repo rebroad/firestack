@@ -94,6 +94,11 @@ func (m *udpErrorMonitor) Close() {
 	done := m.done
 	m.mu.Unlock()
 	<-done
+	// The forwarding goroutine can exit as soon as UDPConn.Read reports the
+	// asynchronous ICMP error. Drain after the polling goroutine stops so a
+	// queued TTL-exceeded message is not lost when that happens before its
+	// next ticker interval.
+	m.drainErrorQueue()
 	if m.errorEvents.Load() == 0 {
 		log.D("udp: traceroute: no socket error-queue events for ttl %d => %s", m.hop.Load(), m.conn.RemoteAddr())
 	} else {
@@ -111,22 +116,28 @@ func (m *udpErrorMonitor) run() {
 		case <-m.stop:
 			return
 		case <-ticker.C:
+			m.drainErrorQueue()
 		}
-		for {
-			hop, exceeded, err := m.readTTLExceeded()
-			if err != nil {
-				if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
-					log.W("udp: traceroute: error queue read failed: %v", err)
-				}
-				break
+	}
+}
+
+// drainErrorQueue forwards any pending TTL-exceeded responses. Close calls it
+// after stopping run so errors racing with UDPConn.Read are still delivered.
+func (m *udpErrorMonitor) drainErrorQueue() {
+	for {
+		hop, exceeded, err := m.readTTLExceeded()
+		if err != nil {
+			if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+				log.W("udp: traceroute: error queue read failed: %v", err)
 			}
-			if exceeded {
-				if ttl := uint8(m.hop.Load()); ttl > 0 {
-					m.ttlExceeded.Add(1)
-					log.D("udp: traceroute: received TTL exceeded from %s for ttl %d", hop, ttl)
-					if !m.gconn.ForwardUDPTimeExceeded(hop, ttl) {
-						log.W("udp: traceroute: could not forward TTL exceeded from %s for ttl %d", hop, ttl)
-					}
+			return
+		}
+		if exceeded {
+			if ttl := uint8(m.hop.Load()); ttl > 0 {
+				m.ttlExceeded.Add(1)
+				log.D("udp: traceroute: received TTL exceeded from %s for ttl %d", hop, ttl)
+				if !m.gconn.ForwardUDPTimeExceeded(hop, ttl) {
+					log.W("udp: traceroute: could not forward TTL exceeded from %s for ttl %d", hop, ttl)
 				}
 			}
 		}
