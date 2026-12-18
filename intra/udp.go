@@ -203,6 +203,7 @@ func (h *udpHandler) proxy(gconn *netstack.GUDPConn, src, dst netip.AddrPort, dm
 	if c, ok := remote.(*net.UDPConn); ok && smm.PID == ipn.Exit && smm.RPID == "" {
 		errorMonitor = newUDPErrorMonitor(gconn, c)
 		remoteWriter.onUDPProbe = errorMonitor.observeProbe
+		remoteWriter.onClose = errorMonitor.Close
 	}
 
 	cid := smm.ID

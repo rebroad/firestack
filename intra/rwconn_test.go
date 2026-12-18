@@ -82,3 +82,34 @@ func TestRWExtWriteWithHopLimitDirectUDP(t *testing.T) {
 		})
 	}
 }
+
+type closeHookTestConn struct {
+	net.Conn
+	closed bool
+}
+
+func (c *closeHookTestConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestRWExtCloseRunsHookBeforeUnderlyingClose(t *testing.T) {
+	conn := &closeHookTestConn{}
+	hookSawOpenConn := false
+	rw := rwext{
+		Conn: conn,
+		onClose: func() {
+			hookSawOpenConn = !conn.closed
+		},
+	}
+
+	if err := rw.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if !hookSawOpenConn {
+		t.Fatal("close hook did not run before closing the underlying connection")
+	}
+	if !conn.closed {
+		t.Fatal("underlying connection was not closed")
+	}
+}

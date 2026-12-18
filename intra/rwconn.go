@@ -24,6 +24,7 @@ type rwext struct {
 	net.Conn               // underlying conn
 	minidle    uint32      // min idle timeout in secs
 	onUDPProbe func(uint8) // called before sending a low-TTL UDP probe
+	onClose    func()      // called before closing the wrapped connection
 }
 
 // TODO? var _ core.DuplexCloser = (*rwext)(nil)
@@ -50,6 +51,13 @@ func (rw rwext) SetTimeout() (secs int, didSet bool) {
 
 func (rw rwext) Unwrap() net.Conn {
 	return rw.Conn
+}
+
+func (rw rwext) Close() error {
+	if rw.onClose != nil {
+		rw.onClose()
+	}
+	return rw.Conn.Close()
 }
 
 func (rw rwext) Read(b []byte) (n int, err error) {
