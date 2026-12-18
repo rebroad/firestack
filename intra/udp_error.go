@@ -36,6 +36,7 @@ type udpErrorMonitor struct {
 	started     bool
 	closed      bool
 	errorEvents atomic.Uint32
+	icmpErrors  atomic.Uint32
 	ttlExceeded atomic.Uint32
 	stop        chan struct{}
 	done        chan struct{}
@@ -101,13 +102,13 @@ func (m *udpErrorMonitor) Close() {
 	<-done
 	// The forwarding goroutine can exit as soon as UDPConn.Read reports the
 	// asynchronous ICMP error. Drain after the polling goroutine stops so a
-	// queued TTL-exceeded message is not lost when that happens before its
+	// queued ICMP error is not lost when that happens before its
 	// next ticker interval.
 	m.drainErrorQueue()
 	if m.errorEvents.Load() == 0 {
 		log.D("udp: traceroute: no socket error-queue events for ttl %d => %s", m.hop.Load(), m.conn.RemoteAddr())
 	} else {
-		log.D("udp: traceroute: read %d socket error-queue event(s), TTL exceeded %d for ttl %d => %s", m.errorEvents.Load(), m.ttlExceeded.Load(), m.hop.Load(), m.conn.RemoteAddr())
+		log.D("udp: traceroute: read %d socket error-queue event(s), forwarded ICMP errors %d (TTL exceeded %d) for ttl %d => %s", m.errorEvents.Load(), m.icmpErrors.Load(), m.ttlExceeded.Load(), m.hop.Load(), m.conn.RemoteAddr())
 	}
 }
 
@@ -130,29 +131,32 @@ func (m *udpErrorMonitor) run() {
 // after stopping run so errors racing with UDPConn.Read are still delivered.
 func (m *udpErrorMonitor) drainErrorQueue() {
 	for {
-		hop, exceeded, err := m.readTTLExceeded()
+		hop, icmpType, icmpCode, ok, err := m.readICMPError()
 		if err != nil {
 			if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
 				log.W("udp: traceroute: error queue read failed: %v", err)
 			}
 			return
 		}
-		if exceeded {
+		if ok {
 			if ttl := uint8(m.hop.Load()); ttl > 0 {
-				m.ttlExceeded.Add(1)
-				log.D("udp: traceroute: received TTL exceeded from %s for ttl %d", hop, ttl)
-				if !m.gconn.ForwardUDPTimeExceeded(hop, ttl) {
-					log.W("udp: traceroute: could not forward TTL exceeded from %s for ttl %d", hop, ttl)
+				m.icmpErrors.Add(1)
+				if icmpType == 11 && icmpCode == 0 {
+					m.ttlExceeded.Add(1)
+				}
+				log.D("udp: traceroute: received ICMP error type=%d code=%d from %s for ttl %d", icmpType, icmpCode, hop, ttl)
+				if !m.gconn.ForwardUDPICMPError(hop, ttl, icmpType, icmpCode) {
+					log.W("udp: traceroute: could not forward ICMP error type=%d code=%d from %s for ttl %d", icmpType, icmpCode, hop, ttl)
 				}
 			}
 		}
 	}
 }
 
-func (m *udpErrorMonitor) readTTLExceeded() (netip.Addr, bool, error) {
+func (m *udpErrorMonitor) readICMPError() (netip.Addr, uint8, uint8, bool, error) {
 	raw, err := m.conn.SyscallConn()
 	if err != nil {
-		return netip.Addr{}, false, err
+		return netip.Addr{}, 0, 0, false, err
 	}
 	var oob [256]byte
 	var payload [1]byte
@@ -161,38 +165,42 @@ func (m *udpErrorMonitor) readTTLExceeded() (netip.Addr, bool, error) {
 	if err := raw.Control(func(fd uintptr) {
 		_, oobn, _, _, recvErr = unix.Recvmsg(int(fd), payload[:], oob[:], unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
 	}); err != nil {
-		return netip.Addr{}, false, err
+		return netip.Addr{}, 0, 0, false, err
 	}
 	if recvErr != nil {
-		return netip.Addr{}, false, recvErr
+		return netip.Addr{}, 0, 0, false, recvErr
 	}
 	cmsgs, err := unix.ParseSocketControlMessage(oob[:oobn])
 	if err != nil {
-		return netip.Addr{}, false, err
+		return netip.Addr{}, 0, 0, false, err
 	}
 	if len(cmsgs) > 0 {
 		m.errorEvents.Add(1)
 	}
-	hop, exceeded := ipv4TTLExceededHop(cmsgs)
-	if !exceeded {
+	hop, icmpType, icmpCode, ok := ipv4ICMPError(cmsgs)
+	if !ok {
 		for _, cmsg := range cmsgs {
-			if cmsg.Header.Level != unix.IPPROTO_IP || cmsg.Header.Type != unix.IP_RECVERR || len(cmsg.Data) < 7 {
-				continue
+			if cmsg.Header.Level == unix.IPPROTO_IP && cmsg.Header.Type == unix.IP_RECVERR && len(cmsg.Data) >= 7 {
+				data := cmsg.Data
+				log.D("udp: traceroute: socket error-queue event origin=%d type=%d code=%d dataLen=%d", data[4], data[5], data[6], len(data))
 			}
-			data := cmsg.Data
-			log.D("udp: traceroute: socket error-queue event origin=%d type=%d code=%d dataLen=%d", data[4], data[5], data[6], len(data))
 		}
 	}
-	return hop, exceeded, nil
+	return hop, icmpType, icmpCode, ok, nil
 }
 
-func ipv4TTLExceededHop(cmsgs []unix.SocketControlMessage) (netip.Addr, bool) {
+func ipv4ICMPError(cmsgs []unix.SocketControlMessage) (netip.Addr, uint8, uint8, bool) {
 	for _, cmsg := range cmsgs {
 		if cmsg.Header.Level != unix.IPPROTO_IP || cmsg.Header.Type != unix.IP_RECVERR || len(cmsg.Data) < 24 {
 			continue
 		}
 		data := cmsg.Data
-		if data[4] != unix.SO_EE_ORIGIN_ICMP || data[5] != 11 || data[6] != 0 {
+		if data[4] != unix.SO_EE_ORIGIN_ICMP {
+			continue
+		}
+		// Traceroute needs both intermediate Time Exceeded replies and the
+		// destination's Port Unreachable reply to know that it has arrived.
+		if !((data[5] == 11 && data[6] == 0) || data[5] == 3) {
 			continue
 		}
 		offender := data[16:] // struct sock_extended_err followed by sockaddr_in
@@ -201,7 +209,7 @@ func ipv4TTLExceededHop(cmsgs []unix.SocketControlMessage) (netip.Addr, bool) {
 		}
 		var addr [4]byte
 		copy(addr[:], offender[4:8])
-		return netip.AddrFrom4(addr), true
+		return netip.AddrFrom4(addr), data[5], data[6], true
 	}
-	return netip.Addr{}, false
+	return netip.Addr{}, 0, 0, false
 }

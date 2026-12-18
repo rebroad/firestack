@@ -198,7 +198,17 @@ func rewriteZeroTierUDPError(packet []byte, outerHeaderLen int, local, remote ne
 // ForwardUDPTimeExceeded synthesizes an ICMPv4 Time Exceeded response for a
 // low-TTL UDP probe and writes it through the Android TUN endpoint.
 func (g *GUDPConn) ForwardUDPTimeExceeded(hop netip.Addr, hopLimit uint8) bool {
+	return g.ForwardUDPICMPError(hop, hopLimit, header.ICMPv4TimeExceeded, header.ICMPv4TTLExceeded)
+}
+
+// ForwardUDPICMPError returns an ICMPv4 error for a proxied low-TTL UDP probe
+// through the Android TUN endpoint. Traceroute relies on the destination's
+// Port Unreachable response as well as intermediate Time Exceeded responses.
+func (g *GUDPConn) ForwardUDPICMPError(hop netip.Addr, hopLimit, icmpType, icmpCode uint8) bool {
 	if g == nil || g.stack == nil || !hop.IsValid() || !hop.Is4() || hop.IsUnspecified() || hopLimit == 0 {
+		return false
+	}
+	if !((icmpType == header.ICMPv4TimeExceeded && icmpCode == header.ICMPv4TTLExceeded) || icmpType == header.ICMPv4DstUnreachable) {
 		return false
 	}
 	src := g.src.Addr().Unmap()
@@ -234,8 +244,8 @@ func (g *GUDPConn) ForwardUDPTimeExceeded(hop netip.Addr, hopLimit uint8) bool {
 		DstAddr:     tcpip.AddrFrom4(src.As4()),
 	})
 	icmp := header.ICMPv4(packet[header.IPv4MinimumSize:])
-	icmp.SetType(header.ICMPv4TimeExceeded)
-	icmp.SetCode(header.ICMPv4TTLExceeded)
+	icmp.SetType(icmpType)
+	icmp.SetCode(icmpCode)
 	copy(packet[header.IPv4MinimumSize+header.ICMPv4MinimumSize:], quoted)
 	icmp.SetChecksum(^checksum.Checksum(packet[header.IPv4MinimumSize:], 0))
 	outerIP.SetChecksum(^outerIP.CalculateChecksum())

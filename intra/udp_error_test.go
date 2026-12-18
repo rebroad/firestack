@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestIPv4TTLExceededHop(t *testing.T) {
+func TestIPv4ICMPError(t *testing.T) {
 	data := make([]byte, 24) // extended error followed by sockaddr_in
 	data[4] = unix.SO_EE_ORIGIN_ICMP
 	data[5] = 11 // ICMP time exceeded
@@ -28,9 +28,15 @@ func TestIPv4TTLExceededHop(t *testing.T) {
 		Data:   data,
 	}}
 
-	hop, ok := ipv4TTLExceededHop(cmsgs)
-	if !ok || hop != netip.MustParseAddr("10.1.20.1") {
-		t.Fatalf("hop = %s, ok = %t; want 10.1.20.1, true", hop, ok)
+	hop, icmpType, icmpCode, ok := ipv4ICMPError(cmsgs)
+	if !ok || hop != netip.MustParseAddr("10.1.20.1") || icmpType != 11 || icmpCode != 0 {
+		t.Fatalf("error = %s type=%d code=%d ok=%t; want 10.1.20.1 type=11 code=0", hop, icmpType, icmpCode, ok)
+	}
+
+	data[5], data[6] = 3, 3 // destination port unreachable
+	hop, icmpType, icmpCode, ok = ipv4ICMPError(cmsgs)
+	if !ok || hop != netip.MustParseAddr("10.1.20.1") || icmpType != 3 || icmpCode != 3 {
+		t.Fatalf("error = %s type=%d code=%d ok=%t; want 10.1.20.1 type=3 code=3", hop, icmpType, icmpCode, ok)
 	}
 }
 
