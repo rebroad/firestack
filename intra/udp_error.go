@@ -145,7 +145,7 @@ func (m *udpErrorMonitor) drainErrorQueue() {
 					m.ttlExceeded.Add(1)
 				}
 				log.D("udp: traceroute: received ICMP error type=%d code=%d from %s for ttl %d", icmpType, icmpCode, hop, ttl)
-				if !m.gconn.ForwardUDPICMPError(hop, ttl, icmpType, icmpCode) {
+				if !m.gconn.ForwardUDPICMPError(hop, ttl, header.ICMPv4Type(icmpType), header.ICMPv4Code(icmpCode)) {
 					log.W("udp: traceroute: could not forward ICMP error type=%d code=%d from %s for ttl %d", icmpType, icmpCode, hop, ttl)
 				}
 			}

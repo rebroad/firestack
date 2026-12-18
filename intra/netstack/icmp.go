@@ -204,7 +204,7 @@ func (g *GUDPConn) ForwardUDPTimeExceeded(hop netip.Addr, hopLimit uint8) bool {
 // ForwardUDPICMPError returns an ICMPv4 error for a proxied low-TTL UDP probe
 // through the Android TUN endpoint. Traceroute relies on the destination's
 // Port Unreachable response as well as intermediate Time Exceeded responses.
-func (g *GUDPConn) ForwardUDPICMPError(hop netip.Addr, hopLimit, icmpType, icmpCode uint8) bool {
+func (g *GUDPConn) ForwardUDPICMPError(hop netip.Addr, hopLimit uint8, icmpType header.ICMPv4Type, icmpCode header.ICMPv4Code) bool {
 	if g == nil || g.stack == nil || !hop.IsValid() || !hop.Is4() || hop.IsUnspecified() || hopLimit == 0 {
 		return false
 	}
