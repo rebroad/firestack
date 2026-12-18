@@ -8,8 +8,10 @@ package intra
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -29,5 +31,37 @@ func TestIPv4TTLExceededHop(t *testing.T) {
 	hop, ok := ipv4TTLExceededHop(cmsgs)
 	if !ok || hop != netip.MustParseAddr("10.1.20.1") {
 		t.Fatalf("hop = %s, ok = %t; want 10.1.20.1, true", hop, ok)
+	}
+}
+
+func TestUDPErrorMonitorPollsAsyncErrorQueue(t *testing.T) {
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := listener.LocalAddr().(*net.UDPAddr)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := net.DialUDP("udp4", nil, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	monitor := newUDPErrorMonitor(nil, conn)
+	monitor.observeProbe(1)
+	defer monitor.Close()
+
+	if _, err := conn.Write([]byte("probe")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for monitor.errorEvents.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := monitor.errorEvents.Load(); got == 0 {
+		t.Fatal("error monitor did not observe the asynchronous UDP error")
 	}
 }

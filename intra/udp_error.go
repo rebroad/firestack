@@ -23,6 +23,11 @@ import (
 
 const maxTracerouteTTL = 64
 
+// Poll faster than the UDP read loop can surface and consume an asynchronous
+// ICMP error through SO_ERROR. Traceroute probes can receive that error within
+// a few milliseconds, before a 25 ms poller gets its first tick.
+const tracerouteErrorPollInterval = time.Millisecond
+
 type udpErrorMonitor struct {
 	conn        *net.UDPConn
 	gconn       *netstack.GUDPConn
@@ -108,7 +113,7 @@ func (m *udpErrorMonitor) Close() {
 
 func (m *udpErrorMonitor) run() {
 	defer close(m.done)
-	ticker := time.NewTicker(25 * time.Millisecond)
+	ticker := time.NewTicker(tracerouteErrorPollInterval)
 	defer ticker.Stop()
 
 	for {
