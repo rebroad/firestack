@@ -27,6 +27,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -53,7 +54,9 @@ type fiveTuple struct {
 }
 
 func (t fiveTuple) String() string {
-	return fmt.Sprintf("%d | :%d => :%d", t.proto, t.srcPort, t.dstPort)
+	src := net.JoinHostPort(net.IP(t.srcAddr).String(), strconv.Itoa(int(t.srcPort)))
+	dst := net.JoinHostPort(net.IP(t.dstAddr).String(), strconv.Itoa(int(t.dstPort)))
+	return fmt.Sprintf("%d | %s => %s", t.proto, src, dst)
 }
 
 // tcpipConnectionID returns a tcpip connection id tuple based on the data found
