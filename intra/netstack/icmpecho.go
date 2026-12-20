@@ -223,7 +223,12 @@ func (r *icmpResponder) process(h *icmpForwarder, nic tcpip.NICID, pkt *wire.Par
 		return
 	}
 
-	pinged := h.h.Ping(icmpMsg, src, dst)
+	pinged := pingWithHopLimit(h.h, icmpMsg, src, dst, pkt.HopLimit, func(hop netip.Addr, icmpType, icmpCode uint8) {
+		// The responder path owns the original TUN packet as bytes rather than a
+		// gVisor PacketBuffer. Quote it directly in the ICMP error returned to
+		// Android so traceroute can associate the router response with its probe.
+		h.forwardICMPProbeErrorPacket(pkt.Buffer(), hop, icmpType, icmpCode)
+	})
 
 	resp, proto, l4proto, tag, err := r.echoReply(pkt, payload, pinged)
 	notok = err != nil || len(resp) == 0

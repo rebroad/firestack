@@ -117,6 +117,8 @@ type Parsed struct {
 	IPVersion uint8
 	// IPProto is the IP subprotocol (UDP, TCP, etc.). Valid iff IPVersion != 0.
 	IPProto Proto
+	// HopLimit is the IPv4 TTL or IPv6 hop limit from the original packet.
+	HopLimit uint8
 	// Src is the source address. Family matches IPVersion. Port is
 	// valid iff IPProto == TCP || IPProto == UDP || IPProto == SCTP.
 	Src netip.AddrPort
@@ -164,6 +166,7 @@ func (q *Parsed) decode(b []byte, trunc bool) {
 	q.b = b
 	q.trunc = trunc
 	q.CaptureMeta = CaptureMeta{} // Clear any capture metadata if it exists.
+	q.HopLimit = 0
 
 	if len(b) < 1 {
 		q.IPVersion = 0
@@ -191,6 +194,7 @@ func (q *Parsed) decode4(b []byte) {
 	}
 
 	// Check that it's IPv4.
+	q.HopLimit = b[8]
 	q.IPProto = Proto(b[9])
 	q.length = int(binary.BigEndian.Uint16(b[2:4]))
 	if !q.trunc && len(b) < q.length {
@@ -322,6 +326,7 @@ func (q *Parsed) decode6(b []byte) {
 		return
 	}
 
+	q.HopLimit = b[7]
 	q.IPProto = Proto(b[6])
 	q.length = int(binary.BigEndian.Uint16(b[4:6])) + IP6HeaderLength
 	if !q.trunc && len(b) < q.length {

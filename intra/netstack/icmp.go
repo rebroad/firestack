@@ -282,7 +282,14 @@ func (f *icmpForwarder) forwardICMPProbeError(pkt *stack.PacketBuffer, hop netip
 	}
 	quoted := original.Flatten()
 	original.Release()
-	if len(quoted) < header.IPv4MinimumSize+header.ICMPv4MinimumSize {
+	return f.forwardICMPProbeErrorPacket(quoted, hop, icmpType, icmpCode)
+}
+
+func (f *icmpForwarder) forwardICMPProbeErrorPacket(quoted []byte, hop netip.Addr, icmpType, icmpCode uint8) bool {
+	if f == nil || f.s == nil || len(quoted) < header.IPv4MinimumSize+header.ICMPv4MinimumSize || !hop.IsValid() || !hop.Is4() || hop.IsUnspecified() {
+		return false
+	}
+	if !((icmpType == uint8(header.ICMPv4TimeExceeded) && icmpCode == uint8(header.ICMPv4TTLExceeded)) || icmpType == uint8(header.ICMPv4DstUnreachable)) {
 		return false
 	}
 	quotedIP := header.IPv4(quoted)

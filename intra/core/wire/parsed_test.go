@@ -42,6 +42,9 @@ func TestParsedDecodeICMPv6EchoRequest(t *testing.T) {
 	if p.IPProto != ICMPv6 {
 		t.Fatalf("IPProto got %v, want %v", p.IPProto, ICMPv6)
 	}
+	if p.HopLimit != 64 {
+		t.Fatalf("HopLimit got %d, want 64", p.HopLimit)
+	}
 
 	wantSrc := netip.MustParseAddr("fd66:f83a:c650::1")
 	wantDst := netip.MustParseAddr("2606:4700::6810:84e5")
@@ -60,4 +63,19 @@ func TestParsedDecodeICMPv6EchoRequest(t *testing.T) {
 		t.Fatalf("expected packet to be ICMPv6 echo request")
 	}
 	t.Log(p.ICMPHeaderString())
+}
+
+func TestParsedDecodeIPv4TTL(t *testing.T) {
+	pkt := make([]byte, IP4HeaderLength+icmp4HeaderLength)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+	pkt[8] = 3
+	pkt[9] = byte(ICMPv4)
+	pkt[20] = byte(ICMP4EchoRequest)
+
+	var p Parsed
+	p.Decode(pkt)
+	if p.HopLimit != 3 {
+		t.Fatalf("HopLimit got %d, want 3", p.HopLimit)
+	}
 }
