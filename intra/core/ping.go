@@ -150,6 +150,8 @@ func EchoWithHopLimit(pc net.PacketConn, pkt []byte, dst net.Addr, v4 bool, hopL
 	if hopLimit < ttl {
 		if queueErr := enableICMPProbeErrors(pc, v4); queueErr != nil {
 			log.D("core: icmp: enable error queue failed: %v", queueErr)
+		} else {
+			log.D("core: icmp: traceroute error queue enabled for hop limit %d", hopLimit)
 		}
 	}
 
@@ -182,6 +184,7 @@ func EchoWithHopLimit(pc net.PacketConn, pkt []byte, dst net.Addr, v4 bool, hopL
 			if probeErr, queueErr := readICMPProbeError(pc, v4); queueErr != nil {
 				log.D("core: icmp: error queue read failed: %v", queueErr)
 			} else if probeErr != nil {
+				log.D("core: icmp: traceroute received error type=%d code=%d from %s for hop limit %d", probeErr.Type, probeErr.Code, probeErr.Source, hopLimit)
 				return nil, &net.UDPAddr{IP: net.IP(probeErr.Source.AsSlice())}, probeErr
 			}
 		}

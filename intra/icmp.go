@@ -37,6 +37,7 @@ const (
 	icmpFloodHits     = 10 // pings allowed per source per window
 	icmptarpitMaxSecs = 5  // max stall per ping
 	icmpFloodTrackTTL = 10 * time.Second
+	icmpDefaultTTL    = 64
 )
 
 func NewICMPHandler(pctx context.Context, resolver dnsx.Resolver, prox ipn.ProxyProvider, listener Listener) netstack.GICMPHandler {
@@ -91,7 +92,7 @@ func (h *icmpHandler) TranslateZeroTierUDPError(src, dst netip.AddrPort) (local,
 // see: sturmflut.github.io/linux/ubuntu/2015/01/17/unprivileged-icmp-sockets-on-linux/
 // ex: github.com/prometheus-community/pro-bing/blob/0bacb2d5e/ping.go#L703
 func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bool) {
-	return h.PingWithHopLimit(msg, source, target, 64, nil)
+	return h.PingWithHopLimit(msg, source, target, icmpDefaultTTL, nil)
 }
 
 // PingWithHopLimit proxies an ICMP echo request while preserving its original
@@ -123,6 +124,9 @@ func (h *icmpHandler) PingWithHopLimit(msg []byte, source, target netip.AddrPort
 		smm.Rtt = rtt.Milliseconds()
 		h.queueSummary(smm.done(err)) // err may be nil
 	}()
+	if hopLimit > 0 && hopLimit < icmpDefaultTTL {
+		log.D4(cid, "t.icmp: traceroute: probing %s with hop limit %d", target, hopLimit)
+	}
 
 	if h.status.Load() == HDLEND {
 		err = log.EE4(cid, "t.icmp: handler ended (%s => %s)", source, target)
@@ -143,10 +147,15 @@ func (h *icmpHandler) PingWithHopLimit(msg []byte, source, target netip.AddrPort
 		return false // denied
 	}
 
-	// delay flooders; this fn is async, so stalling doesn't block dispatchers
-	if secs := h.maybeStall(source); secs > 0 {
-		log.I4(cid, "t.icmp: flood: stalled %s => %s for %ds", source, target, secs)
-		time.Sleep(time.Duration(secs) * time.Second)
+	// Do not tarpit low-TTL traceroute probes: a normal route trace sends more
+	// than icmpFloodHits probes from the same source, and delaying each probe
+	// past the caller's timeout hides every hop.
+	if hopLimit >= icmpDefaultTTL {
+		// delay flooders; this fn is async, so stalling doesn't block dispatchers
+		if secs := h.maybeStall(source); secs > 0 {
+			log.I4(cid, "t.icmp: flood: stalled %s => %s for %ds", source, target, secs)
+			time.Sleep(time.Duration(secs) * time.Second)
+		}
 	}
 
 	if px, err = h.prox.ProxyTo(cid, dst, "icmp", uid, pids); err != nil || px == nil {
