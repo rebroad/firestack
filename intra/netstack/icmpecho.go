@@ -242,6 +242,7 @@ func (r *icmpResponder) process(h *icmpForwarder, nic tcpip.NICID, pkt *wire.Par
 		return
 	}
 
+	log.D("icmp: responder: delivering %s <= %s (%s; ping? %t)", dst, src, tag, pinged)
 	r.inject(nic, proto, l4proto, resp)
 }
 
@@ -292,6 +293,11 @@ func (r *icmpResponder) inject(nic tcpip.NICID, proto tcpip.NetworkProtocolNumbe
 	sz := pkt.Size()
 	n, err := ep.WritePackets(list)
 	logeif(e(err))("icmp: responder: inject %d to tun (n: %d; sz: %d); err? %v", proto, n, sz, err)
+	if err == nil && n == 1 {
+		log.D("icmp: responder: injected packet to tun (proto=%d; sz=%d)", proto, sz)
+	} else if err == nil {
+		log.W("icmp: responder: short TUN write (proto=%d; packets=%d; sz=%d)", proto, n, sz)
+	}
 }
 
 func trunc(b []byte, n int) string {
