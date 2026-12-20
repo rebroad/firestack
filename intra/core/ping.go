@@ -120,9 +120,19 @@ func Ping(pc net.PacketConn, ipp netip.AddrPort) (ok bool, rtt time.Duration, er
 }
 
 func Echo(pc net.PacketConn, pkt []byte, dst net.Addr, v4 bool) (reply []byte, from net.Addr, err error) {
+	return EchoWithHopLimit(pc, pkt, dst, v4, ttl)
+}
+
+// EchoWithHopLimit sends one ICMP echo request using hopLimit as its outgoing
+// IP TTL (IPv4) or hop limit (IPv6). This is required for ICMP traceroute,
+// where each echo request uses a different hop limit.
+func EchoWithHopLimit(pc net.PacketConn, pkt []byte, dst net.Addr, v4 bool, hopLimit uint8) (reply []byte, from net.Addr, err error) {
 	var n int
 
-	if ttlerr := setttl(pc, v4); ttlerr != nil {
+	if hopLimit == 0 {
+		hopLimit = ttl
+	}
+	if ttlerr := setttl(pc, v4, hopLimit); ttlerr != nil {
 		log.D("core: icmp: setttl failed: %v", ttlerr)
 	}
 
@@ -162,7 +172,7 @@ func bytesToTime(b []byte) time.Time {
 	return time.Unix(nsec/1000000000, nsec%1000000000)
 }
 
-func setttl(c MinConn, v4 bool) (err error) {
+func setttl(c MinConn, v4 bool, hopLimit uint8) (err error) {
 	if c, ok := c.(ControlConn); ok {
 		raw, ctlErr := c.SyscallConn()
 		if ctlErr != nil || raw == nil {
@@ -172,10 +182,10 @@ func setttl(c MinConn, v4 bool) (err error) {
 		ctlErr = raw.Control(func(fd uintptr) {
 			if v4 {
 				// err1 := unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTTL, 1)
-				ttlErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL, ttl)
+				ttlErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL, int(hopLimit))
 			} else {
 				// err1 := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVHOPLIMIT, 1)
-				ttlErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, ttl)
+				ttlErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, int(hopLimit))
 			}
 		})
 		return JoinErr(ctlErr, ttlErr)
@@ -209,12 +219,12 @@ func setttl(c MinConn, v4 bool) (err error) {
 
 	if raw4 != nil {
 		err1 := raw4.SetControlMessage(ipv4.FlagTTL, true)
-		err2 := raw4.SetTTL(ttl)
+		err2 := raw4.SetTTL(int(hopLimit))
 		return JoinErr(err1, err2)
 	}
 	if raw6 != nil {
 		err1 := raw6.SetControlMessage(ipv6.FlagHopLimit, true)
-		err2 := raw6.SetHopLimit(ttl)
+		err2 := raw6.SetHopLimit(int(hopLimit))
 		return JoinErr(err1, err2)
 	}
 	return errPacketConnNotNetConn

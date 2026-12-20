@@ -90,6 +90,13 @@ func (h *icmpHandler) TranslateZeroTierUDPError(src, dst netip.AddrPort) (local,
 // see: sturmflut.github.io/linux/ubuntu/2015/01/17/unprivileged-icmp-sockets-on-linux/
 // ex: github.com/prometheus-community/pro-bing/blob/0bacb2d5e/ping.go#L703
 func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bool) {
+	return h.PingWithHopLimit(msg, source, target, 64)
+}
+
+// PingWithHopLimit proxies an ICMP echo request while preserving its original
+// IP TTL/hop limit. This allows ICMP-based traceroute clients to receive the
+// expected time-exceeded responses from intermediate routers.
+func (h *icmpHandler) PingWithHopLimit(msg []byte, source, target netip.AddrPort, hopLimit uint8) (echoed bool) {
 	var px ipn.Proxy = nil
 	var err error
 	var tx, rx int
@@ -197,7 +204,7 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 
 	tx = len(msg)
 	// todo: construct ICMP header? github.com/prometheus-community/pro-bing/blob/0bacb2d5e7/ping.go#L717
-	reply, from, err := core.Echo(uc, msg, net.UDPAddrFromAddrPort(dst), target.Addr().Is4())
+	reply, from, err := core.EchoWithHopLimit(uc, msg, net.UDPAddrFromAddrPort(dst), target.Addr().Is4(), hopLimit)
 	rx = len(reply)
 	rtt = time.Since(rttstart)
 	// todo: ignore non-ICMP replies in b: github.com/prometheus-community/pro-bing/blob/0bacb2d5e7/ping.go#L630

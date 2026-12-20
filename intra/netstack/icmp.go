@@ -25,6 +25,19 @@ type GICMPHandler interface {
 	GEchoConnHandler
 }
 
+// GICMPHopLimitHandler handles echo requests while preserving the original IP
+// hop limit. It is optional so existing echo handlers retain their old API.
+type GICMPHopLimitHandler interface {
+	PingWithHopLimit(msg []byte, source, target netip.AddrPort, hopLimit uint8) bool
+}
+
+func pingWithHopLimit(h GICMPHandler, msg []byte, src, dst netip.AddrPort, hopLimit uint8) bool {
+	if handler, ok := h.(GICMPHopLimitHandler); ok {
+		return handler.PingWithHopLimit(msg, src, dst, hopLimit)
+	}
+	return h.Ping(msg, src, dst)
+}
+
 // GDefaultEchoReplyHandler lets a handler defer a local echo request to
 // gVisor's built-in responder. gVisor normally sends its own echo reply after
 // delivering the packet to the custom handler, so custom replies would be
@@ -387,7 +400,7 @@ func (f *icmpForwarder) reply4(id stack.TransportEndpointID, pkt *stack.PacketBu
 		defer route.Release()
 		defer pkt.DecRef()
 
-		if !f.h.Ping(data, src, dst) { // unreachable
+		if !pingWithHopLimit(f.h, data, src, dst, ipHdr.TTL()) { // unreachable
 			err = f.icmpErr4(pkt, header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable)
 		} else { // reachable
 			originRef := replyData.AsSlice()
@@ -473,8 +486,9 @@ func (f *icmpForwarder) reply6(id stack.TransportEndpointID, pkt *stack.PacketBu
 	}
 
 	l4hdr := pkt.TransportHeader().Slice()
-	if len(l4hdr) < header.ICMPv6MinimumSize {
-		log.E("icmp: v6: %s: invalid packet size %d; l4hdr: %d", f.o, pkt.Size(), len(l4hdr))
+	l3hdr := pkt.NetworkHeader().Slice()
+	if len(l4hdr) < header.ICMPv6MinimumSize || len(l3hdr) < header.IPv6MinimumSize {
+		log.E("icmp: v6: %s: invalid packet size %d; l3hdr: %d / l4hdr: %d", f.o, pkt.Size(), len(l3hdr), len(l4hdr))
 		return // not handled
 	}
 
@@ -526,7 +540,7 @@ func (f *icmpForwarder) reply6(id stack.TransportEndpointID, pkt *stack.PacketBu
 		defer pkt.DecRef()
 
 		var err tcpip.Error
-		if !f.h.Ping(data, src, dst) { // unreachable
+		if !pingWithHopLimit(f.h, data, src, dst, header.IPv6(l3hdr).HopLimit()) { // unreachable
 			err = f.icmpErr6(id, pkt, header.ICMPv6DstUnreachable, header.ICMPv6NetworkUnreachable)
 		} else { // reachable
 			// ICMPv6EchoMinimumSize is 8: type(1) + code(1) + checksum(2) + ident(2) + seq(2)
