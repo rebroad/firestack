@@ -242,6 +242,94 @@ func TestDirectUDPTimeExceededIsForwardedToTun(t *testing.T) {
 	}
 }
 
+func TestICMPEchoTimeExceededIsForwardedToTun(t *testing.T) {
+	s := NewNetstack()
+	defer s.Close()
+	tun := channel.New(1, 1500, "")
+	if err := s.CreateNIC(settings.NICID, tun); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSpoofing(settings.NICID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPromiscuousMode(settings.NICID, true); err != nil {
+		t.Fatal(err)
+	}
+	app := tcpip.AddrFrom4([4]byte{10, 111, 222, 3})
+	remote := tcpip.AddrFrom4([4]byte{8, 8, 8, 8})
+	if err := s.AddProtocolAddress(settings.NICID, tcpip.ProtocolAddress{
+		Protocol: header.IPv4ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{
+			Address:   app,
+			PrefixLen: 32,
+		},
+	}, stack.AddressProperties{PEB: stack.CanBePrimaryEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRouteTable(DefaultRoutes())
+
+	payload := []byte{0, 0, 0, 0, 0, 1, 0, 1}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv4MinimumSize + header.ICMPv4MinimumSize,
+		Payload:            buffer.MakeWithData(payload),
+	})
+	defer pkt.DecRef()
+	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	pkt.TransportProtocolNumber = header.ICMPv4ProtocolNumber
+	ip := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(header.IPv4MinimumSize + header.ICMPv4MinimumSize + len(payload)),
+		TTL:         1,
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr:     app,
+		DstAddr:     remote,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	request := header.ICMPv4(pkt.TransportHeader().Push(header.ICMPv4MinimumSize))
+	request.SetType(header.ICMPv4Echo)
+	request.SetCode(0)
+	request.SetChecksum(header.ICMPv4Checksum(request, pkt.Data().Checksum()))
+
+	f := &icmpForwarder{o: "test", s: s}
+	hop := netip.MustParseAddr("10.1.20.1")
+	if !f.forwardICMPProbeError(pkt, hop, uint8(header.ICMPv4TimeExceeded), uint8(header.ICMPv4TTLExceeded)) {
+		t.Fatal("ICMP Time Exceeded was not forwarded")
+	}
+
+	out := tun.Read()
+	if out == nil {
+		t.Fatal("no ICMP error reached the TUN NIC")
+	}
+	defer out.DecRef()
+	outIP := header.IPv4(out.NetworkHeader().Slice())
+	if got := outIP.SourceAddress(); got != tcpip.AddrFrom4(hop.As4()) {
+		t.Fatalf("ICMP source = %s; want %s", got, hop)
+	}
+	if got := outIP.DestinationAddress(); got != app {
+		t.Fatalf("ICMP destination = %s; want %s", got, app)
+	}
+	data, ok := out.Data().PullUp(out.Data().Size())
+	if !ok {
+		t.Fatal("ICMP error payload is too short")
+	}
+	if got := checksum.Checksum(data, 0); got != 0xffff {
+		t.Fatalf("ICMP checksum = %#x; want %#x", got, 0xffff)
+	}
+	if got := header.ICMPv4(data[:header.ICMPv4MinimumSize]).Type(); got != header.ICMPv4TimeExceeded {
+		t.Fatalf("ICMP type = %d; want Time Exceeded", got)
+	}
+	quote := data[header.ICMPv4MinimumSize:]
+	if got := header.IPv4(quote).TTL(); got != 1 {
+		t.Fatalf("quoted TTL = %d; want 1", got)
+	}
+	if got := header.IPv4(quote).Protocol(); got != uint8(header.ICMPv4ProtocolNumber) {
+		t.Fatalf("quoted protocol = %d; want ICMPv4", got)
+	}
+	if got := header.ICMPv4(quote[header.IPv4MinimumSize:]).Type(); got != header.ICMPv4Echo {
+		t.Fatalf("quoted ICMP type = %d; want Echo Request", got)
+	}
+}
+
 func TestDirectUDPDestinationUnreachableIsForwardedToTun(t *testing.T) {
 	s := NewNetstack()
 	defer s.Close()

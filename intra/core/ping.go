@@ -9,6 +9,7 @@ package core
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	mrand "math/rand/v2"
@@ -39,7 +40,20 @@ const (
 	timeout          = 3 * time.Second
 	protocolICMP     = 1
 	protocolIPv6ICMP = 58
+	probeErrorPoll   = 20 * time.Millisecond
 )
+
+// ICMPProbeError describes an ICMP error returned for a low-hop-limit echo
+// request. Source is the router that generated the error.
+type ICMPProbeError struct {
+	Source netip.Addr
+	Type   uint8
+	Code   uint8
+}
+
+func (e *ICMPProbeError) Error() string {
+	return fmt.Sprintf("icmp probe error type=%d code=%d from %s", e.Type, e.Code, e.Source)
+}
 
 // from: github.com/go-ping/ping/blob/caaf2b72ea5/ping.go
 func Ping(pc net.PacketConn, ipp netip.AddrPort) (ok bool, rtt time.Duration, err error) {
@@ -127,16 +141,19 @@ func Echo(pc net.PacketConn, pkt []byte, dst net.Addr, v4 bool) (reply []byte, f
 // IP TTL (IPv4) or hop limit (IPv6). This is required for ICMP traceroute,
 // where each echo request uses a different hop limit.
 func EchoWithHopLimit(pc net.PacketConn, pkt []byte, dst net.Addr, v4 bool, hopLimit uint8) (reply []byte, from net.Addr, err error) {
-	var n int
-
 	if hopLimit == 0 {
 		hopLimit = ttl
 	}
 	if ttlerr := setttl(pc, v4, hopLimit); ttlerr != nil {
 		log.D("core: icmp: setttl failed: %v", ttlerr)
 	}
+	if hopLimit < ttl {
+		if queueErr := enableICMPProbeErrors(pc, v4); queueErr != nil {
+			log.D("core: icmp: enable error queue failed: %v", queueErr)
+		}
+	}
 
-	n, err = pc.WriteTo(pkt, dst)
+	n, err := pc.WriteTo(pkt, dst)
 	logev(err)("core: icmp: egress: write(=> %v) ping; done %d/%d; err? %v",
 		dst, n, len(pkt), err)
 	if err != nil {
@@ -144,14 +161,115 @@ func EchoWithHopLimit(pc net.PacketConn, pkt []byte, dst net.Addr, v4 bool, hopL
 		return
 	}
 
-	extend(pc)
-	n, from, err = pc.ReadFrom(pkt)
-	reply = pkt[:n] // trunc
+	deadline := time.Now().Add(timeout)
+	defer pc.SetReadDeadline(time.Time{})
+	for {
+		readDeadline := time.Now().Add(probeErrorPoll)
+		if readDeadline.After(deadline) {
+			readDeadline = deadline
+		}
+		if err = pc.SetReadDeadline(readDeadline); err != nil {
+			return nil, nil, err
+		}
+		n, addr, readErr := pc.ReadFrom(pkt)
+		if readErr == nil {
+			reply, from = pkt[:n], addr // trunc
+			log.VV("core: icmp: ingress: read(<= %v / %v) ping done; done %d", dst, from, n)
+			return
+		}
 
-	logev(err)("core: icmp: ingress: read(<= %v / %v) ping done; done %d; err? %v",
-		dst, from, n, err)
-	// TODO: on err, unreachable reply?
-	return
+		if hopLimit < ttl {
+			if probeErr, queueErr := readICMPProbeError(pc, v4); queueErr != nil {
+				log.D("core: icmp: error queue read failed: %v", queueErr)
+			} else if probeErr != nil {
+				return nil, &net.UDPAddr{IP: net.IP(probeErr.Source.AsSlice())}, probeErr
+			}
+		}
+
+		if ne, ok := readErr.(net.Error); ok && ne.Timeout() && time.Now().Before(deadline) {
+			continue
+		}
+		return nil, addr, readErr
+	}
+}
+
+func enableICMPProbeErrors(pc net.PacketConn, v4 bool) error {
+	conn, ok := pc.(ControlConn)
+	if !ok {
+		return errPacketConnNotNetConn
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil || raw == nil {
+		return OneErr(err, errNotSyscallConn)
+	}
+	level, option := unix.IPPROTO_IPV6, unix.IPV6_RECVERR
+	if v4 {
+		level, option = unix.IPPROTO_IP, unix.IP_RECVERR
+	}
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) {
+		sockErr = unix.SetsockoptInt(int(fd), level, option, 1)
+	}); err != nil {
+		return JoinErr(err, sockErr)
+	}
+	return sockErr
+}
+
+func readICMPProbeError(pc net.PacketConn, v4 bool) (*ICMPProbeError, error) {
+	conn, ok := pc.(ControlConn)
+	if !ok {
+		return nil, errPacketConnNotNetConn
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil || raw == nil {
+		return nil, OneErr(err, errNotSyscallConn)
+	}
+	var oob [256]byte
+	var payload [1]byte
+	var oobn int
+	var recvErr error
+	if err := raw.Control(func(fd uintptr) {
+		_, oobn, _, _, recvErr = unix.Recvmsg(int(fd), payload[:], oob[:], unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
+	}); err != nil {
+		return nil, err
+	}
+	if recvErr != nil {
+		if errors.Is(recvErr, unix.EAGAIN) || errors.Is(recvErr, unix.EWOULDBLOCK) || errors.Is(recvErr, unix.EINTR) {
+			return nil, nil
+		}
+		return nil, recvErr
+	}
+	cmsgs, err := unix.ParseSocketControlMessage(oob[:oobn])
+	if err != nil {
+		return nil, err
+	}
+	for _, cmsg := range cmsgs {
+		level, option, origin := int32(unix.IPPROTO_IPV6), int32(unix.IPV6_RECVERR), uint8(unix.SO_EE_ORIGIN_ICMP6)
+		family, addressOffset, addressLen := uint16(unix.AF_INET6), 24, 16
+		if v4 {
+			level, option, origin = int32(unix.IPPROTO_IP), int32(unix.IP_RECVERR), uint8(unix.SO_EE_ORIGIN_ICMP)
+			family, addressOffset, addressLen = uint16(unix.AF_INET), 20, 4
+		}
+		data := cmsg.Data
+		if cmsg.Header.Level != level || cmsg.Header.Type != option || len(data) < addressOffset+addressLen || data[4] != origin {
+			continue
+		}
+		timeExceeded := (v4 && data[5] == 11 && data[6] == 0) || (!v4 && data[5] == 3 && data[6] == 0)
+		destinationUnreachable := (v4 && data[5] == 3) || (!v4 && data[5] == 1)
+		if !timeExceeded && !destinationUnreachable {
+			continue
+		}
+		offender := data[16:]
+		if len(offender) < addressOffset-16 || binary.NativeEndian.Uint16(offender[:2]) != family {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(offender[addressOffset-16 : addressOffset-16+addressLen])
+		if !ok || addr.IsUnspecified() {
+			continue
+		}
+		return &ICMPProbeError{Source: addr, Type: data[5], Code: data[6]}, nil
+	}
+	return nil, nil
 }
 
 func timeToBytes(t time.Time) []byte {

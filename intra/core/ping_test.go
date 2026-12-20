@@ -8,6 +8,7 @@ package core
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -79,4 +80,43 @@ func TestSetICMPEchoHopLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadICMPProbeErrorQueue(t *testing.T) {
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := listener.LocalAddr().(*net.UDPAddr)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := net.DialUDP("udp4", nil, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := enableICMPProbeErrors(conn, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("probe")); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		probeErr, err := readICMPProbeError(conn, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probeErr != nil {
+			if probeErr.Source != netip.MustParseAddr("127.0.0.1") || probeErr.Type != 3 || probeErr.Code != 3 {
+				t.Fatalf("probe error = %+v; want loopback destination port unreachable", probeErr)
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("ICMP probe error queue did not report the closed UDP port")
 }

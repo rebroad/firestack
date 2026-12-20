@@ -8,6 +8,7 @@ package intra
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"time"
@@ -90,13 +91,13 @@ func (h *icmpHandler) TranslateZeroTierUDPError(src, dst netip.AddrPort) (local,
 // see: sturmflut.github.io/linux/ubuntu/2015/01/17/unprivileged-icmp-sockets-on-linux/
 // ex: github.com/prometheus-community/pro-bing/blob/0bacb2d5e/ping.go#L703
 func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bool) {
-	return h.PingWithHopLimit(msg, source, target, 64)
+	return h.PingWithHopLimit(msg, source, target, 64, nil)
 }
 
 // PingWithHopLimit proxies an ICMP echo request while preserving its original
 // IP TTL/hop limit. This allows ICMP-based traceroute clients to receive the
 // expected time-exceeded responses from intermediate routers.
-func (h *icmpHandler) PingWithHopLimit(msg []byte, source, target netip.AddrPort, hopLimit uint8) (echoed bool) {
+func (h *icmpHandler) PingWithHopLimit(msg []byte, source, target netip.AddrPort, hopLimit uint8, onError func(netip.Addr, uint8, uint8)) (echoed bool) {
 	var px ipn.Proxy = nil
 	var err error
 	var tx, rx int
@@ -210,6 +211,14 @@ func (h *icmpHandler) PingWithHopLimit(msg []byte, source, target netip.AddrPort
 	// todo: ignore non-ICMP replies in b: github.com/prometheus-community/pro-bing/blob/0bacb2d5e7/ping.go#L630
 	logev4(cid, err)("t.icmp: ingress: read(%v <= %v / %v) ping done (send: %d, recv: %d, rtt: %s); postflow? %t; err? %v",
 		source, from, dst, tx, rx, core.FmtPeriod(rtt), awaited, err)
+	var probeErr *core.ICMPProbeError
+	if errors.As(err, &probeErr) {
+		log.I4(cid, "t.icmp: traceroute: received ICMP error type=%d code=%d from %s for hop limit %d", probeErr.Type, probeErr.Code, probeErr.Source, hopLimit)
+		if onError != nil {
+			onError(probeErr.Source, probeErr.Type, probeErr.Code)
+		}
+		return false
+	}
 
 	// TODO: on timeout errs, return false?
 	return true // echoed

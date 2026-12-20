@@ -28,12 +28,12 @@ type GICMPHandler interface {
 // GICMPHopLimitHandler handles echo requests while preserving the original IP
 // hop limit. It is optional so existing echo handlers retain their old API.
 type GICMPHopLimitHandler interface {
-	PingWithHopLimit(msg []byte, source, target netip.AddrPort, hopLimit uint8) bool
+	PingWithHopLimit(msg []byte, source, target netip.AddrPort, hopLimit uint8, onError func(netip.Addr, uint8, uint8)) bool
 }
 
-func pingWithHopLimit(h GICMPHandler, msg []byte, src, dst netip.AddrPort, hopLimit uint8) bool {
+func pingWithHopLimit(h GICMPHandler, msg []byte, src, dst netip.AddrPort, hopLimit uint8, onError func(netip.Addr, uint8, uint8)) bool {
 	if handler, ok := h.(GICMPHopLimitHandler); ok {
-		return handler.PingWithHopLimit(msg, src, dst, hopLimit)
+		return handler.PingWithHopLimit(msg, src, dst, hopLimit, onError)
 	}
 	return h.Ping(msg, src, dst)
 }
@@ -266,6 +266,50 @@ func (g *GUDPConn) ForwardUDPICMPError(hop netip.Addr, hopLimit uint8, icmpType 
 	return forwardICMPv4ErrorToTUN(g.stack, packet, src)
 }
 
+// forwardICMPProbeError sends a router error received for an external ICMP
+// echo probe back through the TUN, quoting the original application packet.
+func (f *icmpForwarder) forwardICMPProbeError(pkt *stack.PacketBuffer, hop netip.Addr, icmpType, icmpCode uint8) bool {
+	if pkt == nil || pkt.NetworkProtocolNumber != header.IPv4ProtocolNumber || !hop.IsValid() || !hop.Is4() || hop.IsUnspecified() {
+		return false
+	}
+	if !((icmpType == uint8(header.ICMPv4TimeExceeded) && icmpCode == uint8(header.ICMPv4TTLExceeded)) || icmpType == uint8(header.ICMPv4DstUnreachable)) {
+		return false
+	}
+	original, err := l3l4(pkt, int64(pkt.Size()))
+	if err != nil {
+		log.W("icmp: v4: %s: cannot quote probe for error: %v", f.o, err)
+		return false
+	}
+	quoted := original.Flatten()
+	original.Release()
+	if len(quoted) < header.IPv4MinimumSize+header.ICMPv4MinimumSize {
+		return false
+	}
+	quotedIP := header.IPv4(quoted)
+	destination := quotedIP.SourceAddress()
+	dst, ok := netip.AddrFromSlice(destination.AsSlice())
+	if !ok || !dst.Is4() || dst.IsUnspecified() {
+		return false
+	}
+	packet := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize+len(quoted))
+	outerIP := header.IPv4(packet)
+	outerIP.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(packet)),
+		TTL:         64,
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(hop.As4()),
+		DstAddr:     tcpip.AddrFrom4(dst.As4()),
+	})
+	icmp := header.ICMPv4(packet[header.IPv4MinimumSize:])
+	icmp.SetType(header.ICMPv4Type(icmpType))
+	icmp.SetCode(header.ICMPv4Code(icmpCode))
+	copy(packet[header.IPv4MinimumSize+header.ICMPv4MinimumSize:], quoted)
+	icmp.SetChecksum(^checksum.Checksum(packet[header.IPv4MinimumSize:], 0))
+	outerIP.SetChecksum(^outerIP.CalculateChecksum())
+
+	return forwardICMPv4ErrorToTUN(f.s, packet, dst)
+}
+
 func forwardICMPv4ErrorToTUN(s *stack.Stack, packet []byte, dst netip.Addr) bool {
 	source := header.IPv4(packet).SourceAddress()
 	remote, ok := netip.AddrFromSlice(source.AsSlice())
@@ -400,7 +444,14 @@ func (f *icmpForwarder) reply4(id stack.TransportEndpointID, pkt *stack.PacketBu
 		defer route.Release()
 		defer pkt.DecRef()
 
-		if !pingWithHopLimit(f.h, data, src, dst, ipHdr.TTL()) { // unreachable
+		forwardedProbeError := false
+		pinged := pingWithHopLimit(f.h, data, src, dst, ipHdr.TTL(), func(hop netip.Addr, typ, code uint8) {
+			forwardedProbeError = f.forwardICMPProbeError(pkt, hop, typ, code)
+		})
+		if forwardedProbeError {
+			return // the router's ICMP error has already been forwarded to the TUN
+		}
+		if !pinged { // unreachable
 			err = f.icmpErr4(pkt, header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable)
 		} else { // reachable
 			originRef := replyData.AsSlice()
@@ -540,7 +591,14 @@ func (f *icmpForwarder) reply6(id stack.TransportEndpointID, pkt *stack.PacketBu
 		defer pkt.DecRef()
 
 		var err tcpip.Error
-		if !pingWithHopLimit(f.h, data, src, dst, header.IPv6(l3hdr).HopLimit()) { // unreachable
+		forwardedProbeError := false
+		pinged := pingWithHopLimit(f.h, data, src, dst, header.IPv6(l3hdr).HopLimit(), func(hop netip.Addr, typ, code uint8) {
+			forwardedProbeError = f.forwardICMPProbeError(pkt, hop, typ, code)
+		})
+		if forwardedProbeError {
+			return // the router's ICMP error has already been forwarded to the TUN
+		}
+		if !pinged { // unreachable
 			err = f.icmpErr6(id, pkt, header.ICMPv6DstUnreachable, header.ICMPv6NetworkUnreachable)
 		} else { // reachable
 			// ICMPv6EchoMinimumSize is 8: type(1) + code(1) + checksum(2) + ident(2) + seq(2)
