@@ -124,8 +124,9 @@ func (h *icmpHandler) PingWithHopLimit(msg []byte, source, target netip.AddrPort
 		smm.Rtt = rtt.Milliseconds()
 		h.queueSummary(smm.done(err)) // err may be nil
 	}()
+	log.D("icmp: incoming echo request to %s with hop limit %d", target, hopLimit)
 	if hopLimit > 0 && hopLimit < icmpDefaultTTL {
-		log.D4(cid, "t.icmp: traceroute: probing %s with hop limit %d", target, hopLimit)
+		log.I4(cid, "t.icmp: traceroute: probing %s with hop limit %d", target, hopLimit)
 	}
 
 	if h.status.Load() == HDLEND {
